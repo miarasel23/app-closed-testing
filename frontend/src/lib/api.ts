@@ -28,10 +28,18 @@ export async function apiFetch<T>(
     headers.set("Authorization", `Bearer ${authToken}`);
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      `Cannot reach backend server (${API_BASE}). Ensure the FastAPI server is running.`,
+      0
+    );
+  }
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;

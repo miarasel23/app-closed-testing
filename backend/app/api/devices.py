@@ -5,7 +5,9 @@ import json
 import re
 import secrets
 import shutil
+import socket
 import subprocess
+import threading
 import time
 from typing import List, Optional
 
@@ -80,6 +82,8 @@ def auto_sync_local_adb_devices(db: Session, owner_id: int, force: bool = False)
                 existing = db.query(ManagedDevice).filter(ManagedDevice.device_uid == serial).first()
                 now = datetime.now(timezone.utc)
                 if existing:
+                    existing.deleted_at = None
+                    existing.is_authorized = True
                     existing.connection_status = "online"
                     existing.screen_width = w
                     existing.screen_height = h
@@ -160,6 +164,69 @@ def delete_group(
     db.delete(group)
     db.commit()
     return {"message": "Group deleted."}
+
+
+@router.post("/pairing/adb-qr")
+def create_adb_wireless_qr(
+    current_user: User = Depends(require_roles("operator", "admin")),
+):
+    """
+    Generate an Android Developer Options 'Pair device with QR code' payload
+    (WIFI:T:ADB;S:<service>;P:<password>;;) and listen via `adb mdns services`
+    to automatically pair and connect the phone when scanned.
+    """
+    service_name = f"ADB_WIFI_{secrets.token_hex(4)}"
+    password = secrets.token_hex(6)
+    qr_payload = f"WIFI:T:ADB;S:{service_name};P:{password};;"
+    owner_id = current_user.id
+
+    def _watch_and_pair():
+        adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            try:
+                mdns = subprocess.run([adb_bin, "mdns", "services"], capture_output=True, text=True, timeout=5)
+                for line in mdns.stdout.splitlines():
+                    if "_adb-tls-pairing._tcp" in line:
+                        parts = line.split()
+                        ip_port = parts[-1] if parts else ""
+                        if ":" in ip_port and (service_name in line or len(parts) >= 3):
+                            pair_res = subprocess.run(
+                                [adb_bin, "pair", ip_port, password],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            if pair_res.returncode == 0 and "Successfully paired" in pair_res.stdout:
+                                db = SessionLocal()
+                                try:
+                                    auto_sync_local_adb_devices(db, owner_id, force=True)
+                                finally:
+                                    db.close()
+                                return
+            except Exception:
+                pass
+            time.sleep(2.0)
+
+    from app.core.database import SessionLocal
+    threading.Thread(target=_watch_and_pair, daemon=True).start()
+    return {"qr_payload": qr_payload, "service_name": service_name, "expires_in_seconds": 120}
+
+
+@router.get("/pairing/server-info")
+def get_pairing_server_info(request: Request, current_user: User = Depends(get_current_user)):
+    """Return the LAN-reachable server URL so QR codes work from phones on Wi-Fi."""
+    port = request.url.port or 8001
+    scheme = request.url.scheme or "http"
+    lan_ip = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        lan_ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    return {"server_url": f"{scheme}://{lan_ip}:{port}", "lan_ip": lan_ip, "port": port}
 
 
 @router.post("/pairing/create", response_model=PairingTokenResponse, status_code=201)

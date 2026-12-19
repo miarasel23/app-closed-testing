@@ -69,6 +69,9 @@ export default function MasterControlPage() {
   const [recording, setRecording] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [checkReport, setCheckReport] = useState<AutoCheckReport | null>(null);
+  const [apkFile, setApkFile] = useState<File | null>(null);
+  const [checkingApk, setCheckingApk] = useState(false);
+  const [progress, setProgress] = useState<{ percent: number; stage: string } | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -97,6 +100,9 @@ export default function MasterControlPage() {
       if (data.frame_b64) {
         setFrames((prev) => ({ ...prev, [data.device_id]: data.frame_b64! }));
       }
+    });
+    socket.on("autocheck_progress", (p: { percent: number; stage: string }) => {
+      setProgress(p);
     });
 
     loadDevices();
@@ -143,6 +149,43 @@ export default function MasterControlPage() {
       );
     } catch (err: unknown) {
       addToast(err instanceof Error ? err.message : "Dispatch failed", "error");
+    }
+  };
+
+  const handleAutoCheck = async () => {
+    if (apkFile) {
+      setCheckingApk(true);
+      setProgress({ percent: 10, stage: "Uploading APK to OmniControl..." });
+      try {
+        const fd = new FormData();
+        fd.append("file", apkFile);
+        fd.append("package_name", packageInput);
+        fd.append("control_mode", mode);
+        fd.append("target_device_ids", JSON.stringify(targetIdsForDispatch()));
+        const res = await apiFetch<{
+          dispatched_count: number;
+          check_report?: AutoCheckReport | null;
+        }>("/control/install-and-check", { method: "POST", body: fd });
+        if (res.check_report) setCheckReport(res.check_report);
+        setProgress({ percent: 100, stage: "Install & Auto-Check complete!" });
+        addToast(`APK installed & checked on ${res.dispatched_count} device(s)`, "success");
+      } catch (err: unknown) {
+        setProgress(null);
+        addToast(err instanceof Error ? err.message : "Auto-check failed", "error");
+      } finally {
+        setCheckingApk(false);
+      }
+      return;
+    }
+    if (packageInput) {
+      setCheckingApk(true);
+      setProgress({ percent: 25, stage: "Checking device / waiting for Play Store install (up to 60s)..." });
+      try {
+        await dispatchAction("check_app", { package_name: packageInput });
+        setProgress({ percent: 100, stage: "Auto-Check finished!" });
+      } finally {
+        setCheckingApk(false);
+      }
     }
   };
 
@@ -340,13 +383,22 @@ export default function MasterControlPage() {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <input
                   value={packageInput}
                   onChange={(e) => setPackageInput(e.target.value)}
                   placeholder="Package or Play Store URL"
-                  className="flex-1 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs font-mono"
+                  className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs font-mono"
                 />
+                <label className="px-2.5 py-1.5 rounded-lg border border-[var(--border)] text-xs font-medium cursor-pointer hover:bg-[var(--surface-muted)]">
+                  {apkFile ? apkFile.name.slice(0, 14) : "+ APK"}
+                  <input
+                    type="file"
+                    accept=".apk"
+                    onChange={(e) => setApkFile(e.target.files?.[0] || null)}
+                    className="hidden"
+                  />
+                </label>
                 <button
                   onClick={() => packageInput && dispatchAction("launch_app", { package_name: packageInput })}
                   className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold"
@@ -354,10 +406,11 @@ export default function MasterControlPage() {
                   Launch
                 </button>
                 <button
-                  onClick={() => packageInput && dispatchAction("check_app", { package_name: packageInput })}
-                  className="px-3 py-1.5 rounded-lg bg-[#16A36A] text-white text-xs font-semibold"
+                  onClick={handleAutoCheck}
+                  disabled={checkingApk}
+                  className="px-3 py-1.5 rounded-lg bg-[#16A36A] text-white text-xs font-semibold disabled:opacity-60"
                 >
-                  Auto-Check
+                  {checkingApk ? "Installing..." : "Auto-Check"}
                 </button>
               </div>
 
@@ -377,6 +430,22 @@ export default function MasterControlPage() {
               </div>
             </div>
           </div>
+
+          {/* Live Auto-Check Progress Bar */}
+          {progress && (
+            <div className="p-4 rounded-xl border border-[#635BFF]/40 bg-[var(--surface)] space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span>{progress.stage}</span>
+                <span>{progress.percent}%</span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-[var(--surface-muted)] overflow-hidden">
+                <div
+                  className="h-full bg-[#635BFF] transition-all duration-300"
+                  style={{ width: `${progress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Auto-Check Verification Report */}
           {checkReport && (

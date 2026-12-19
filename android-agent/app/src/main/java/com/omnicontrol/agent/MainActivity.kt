@@ -36,6 +36,15 @@ class MainActivity : AppCompatActivity() {
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
         try {
+            if (raw.startsWith("http://") || raw.startsWith("https://")) {
+                val uri = android.net.Uri.parse(raw)
+                val server = uri.getQueryParameter("server")?.trim()?.trimEnd('/') ?: ""
+                val code = uri.getQueryParameter("code")?.trim() ?: ""
+                if (server.isNotEmpty() && code.isNotEmpty()) {
+                    pairAndConnect(server, code)
+                    return@registerForActivityResult
+                }
+            }
             val obj = JSONObject(raw)
             val server = obj.getString("server").trim().trimEnd('/')
             val code = obj.getString("pairing_code").trim()

@@ -5,12 +5,13 @@ from pathlib import Path
 from typing import List, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_user, log_activity, require_roles
+from app.core.socketio_server import sio
 from app.models.core import (
     ActivityLog,
     DeviceCommand,
@@ -183,13 +184,15 @@ async def dispatch_control_action(
     checked_pkg: Optional[str] = None
 
     if adb_devs:
+        import concurrent.futures
         import re
         import shutil
         import subprocess
         import time
 
         adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
-        for d in adb_devs:
+
+        def _process_adb_device(d: ManagedDevice):
             w = d.screen_width or 720
             h = d.screen_height or 1600
             cmd_args = None
@@ -229,7 +232,6 @@ async def dispatch_control_action(
                 m_id = re.search(r"[?&]id=([a-zA-Z0-9_.]+)", raw_pkg)
                 m_test = re.search(r"/apps/testing/([a-zA-Z0-9_.]+)", raw_pkg)
                 pkg = m_id.group(1) if m_id else (m_test.group(1) if m_test else raw_pkg)
-                checked_pkg = pkg
 
                 installed = subprocess.run(
                     [adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg],
@@ -240,27 +242,30 @@ async def dispatch_control_action(
                         [adb_bin, "-s", d.device_uid, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"market://details?id={pkg}"],
                         capture_output=True, text=True, timeout=8
                     )
-                    offline_ids.append(d.id)
                     if payload.action_type == "check_app":
-                        device_reports.append(
-                            DeviceCheckReport(
-                                device_id=d.id,
-                                device_name=d.device_name,
-                                model=d.model,
-                                installed=False,
-                                launch_ok=False,
-                                ui_ok=False,
-                                stability_ok=False,
-                                status="not_installed",
-                                detail="Not installed; opened Google Play Store on device.",
+                        now_installed = False
+                        for _ in range(20):
+                            time.sleep(3)
+                            chk = subprocess.run(
+                                [adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg],
+                                capture_output=True, text=True, timeout=6
                             )
-                        )
-                    continue
+                            if "package:" in chk.stdout:
+                                now_installed = True
+                                break
+                        if not now_installed:
+                            return (False, d.id, pkg, DeviceCheckReport(
+                                device_id=d.id, device_name=d.device_name, model=d.model,
+                                installed=False, launch_ok=False, ui_ok=False, stability_ok=False,
+                                status="not_installed",
+                                detail="Opened Google Play Store; tap Install on screen or upload .apk for silent auto-install.",
+                            ))
+                    else:
+                        return (False, d.id, pkg, None)
 
                 if payload.action_type == "launch_app":
                     cmd_args = [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
                 else:
-                    # 1. Clear logcat & launch
                     subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-c"], capture_output=True, timeout=5)
                     launch_res = subprocess.run(
                         [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
@@ -273,7 +278,6 @@ async def dispatch_control_action(
                     )
                     launch_ok = launch_res.returncode == 0 and bool(pid_after_launch.stdout.strip())
 
-                    # 2. Exercise UI functions (40 touch/motion/nav events + scroll + back)
                     ui_res = subprocess.run(
                         [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "--throttle", "150", "--pct-touch", "60", "--pct-motion", "25", "--pct-nav", "15", "40"],
                         capture_output=True, text=True, timeout=25
@@ -284,40 +288,35 @@ async def dispatch_control_action(
                     )
                     ui_ok = ui_res.returncode == 0 and bool(pid_after_ui.stdout.strip())
 
-                    # 3. Scan logcat for crashes/ANRs in this package
                     lc = subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-d", "-t", "300"], capture_output=True, text=True, timeout=8)
                     pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
                     crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
                     anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
                     stability_ok = crashes == 0 and anrs == 0
                     all_ok = launch_ok and ui_ok and stability_ok
-
-                    sent_ids.append(d.id)
-                    device_reports.append(
-                        DeviceCheckReport(
-                            device_id=d.id,
-                            device_name=d.device_name,
-                            model=d.model,
-                            installed=True,
-                            launch_ok=launch_ok,
-                            ui_ok=ui_ok,
-                            stability_ok=stability_ok,
-                            crash_count=crashes,
-                            anr_count=anrs,
-                            status="passed" if all_ok else "failed",
-                            detail="All launch, UI, and stability checks passed." if all_ok else f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}, anrs={anrs}",
-                        )
-                    )
-                    continue
+                    return (True, d.id, pkg, DeviceCheckReport(
+                        device_id=d.id, device_name=d.device_name, model=d.model,
+                        installed=True, launch_ok=launch_ok, ui_ok=ui_ok, stability_ok=stability_ok,
+                        crash_count=crashes, anr_count=anrs,
+                        status="passed" if all_ok else "failed",
+                        detail="All launch, UI, and stability checks passed." if all_ok else f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}, anrs={anrs}",
+                    ))
 
             if cmd_args:
                 res = subprocess.run(cmd_args, capture_output=True, text=True, timeout=10)
-                if res.returncode == 0:
-                    sent_ids.append(d.id)
+                return (res.returncode == 0, d.id, None, None)
+            return (True, d.id, None, None)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(adb_devs))) as pool:
+            for ok, did, pkg_found, rep in pool.map(_process_adb_device, adb_devs):
+                if pkg_found:
+                    checked_pkg = pkg_found
+                if ok:
+                    sent_ids.append(did)
                 else:
-                    offline_ids.append(d.id)
-            else:
-                sent_ids.append(d.id)
+                    offline_ids.append(did)
+                if rep:
+                    device_reports.append(rep)
 
     if payload.action_type == "check_app" and checked_pkg:
         installed_cnt = sum(1 for r in device_reports if r.installed)
@@ -351,6 +350,138 @@ async def dispatch_control_action(
         offline_device_ids=offline_ids,
         action_type=payload.action_type,
         check_report=check_report,
+    )
+
+
+@router.post("/control/install-and-check", response_model=ControlDispatchResponse)
+async def install_apk_and_check(
+    file: UploadFile = File(...),
+    package_name: str = Form(""),
+    control_mode: str = Form("all"),
+    target_device_ids: str = Form("[]"),
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Upload an .apk, silently install on all target ADB devices, launch, and run functional checks."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    import time
+
+    raw = await file.read()
+    if not raw or not (file.filename or "").lower().endswith(".apk"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .apk file.")
+
+    apk_path = (settings.storage_root / f"temp_{uuid.uuid4().hex}.apk").resolve()
+    apk_path.parent.mkdir(parents=True, exist_ok=True)
+    apk_path.write_bytes(raw)
+
+    pkg = package_name.strip()
+    m_id = re.search(r"[?&]id=([a-zA-Z0-9_.]+)", pkg)
+    if m_id:
+        pkg = m_id.group(1)
+    if not pkg:
+        try:
+            from androguard.core.apk import APK
+            pkg = APK(str(apk_path)).get_package() or ""
+        except Exception:
+            pkg = ""
+    if not pkg:
+        raise HTTPException(status_code=400, detail="Could not determine package name from APK; enter package name.")
+
+    try:
+        parsed_ids = json.loads(target_device_ids)
+    except Exception:
+        parsed_ids = []
+
+    q = db.query(ManagedDevice).filter(ManagedDevice.deleted_at.is_(None), ManagedDevice.is_authorized.is_(True))
+    if "admin" not in current_user.role_names:
+        q = q.filter(ManagedDevice.owner_id == current_user.id)
+    if control_mode in {"selected", "single"} and parsed_ids:
+        q = q.filter(ManagedDevice.id.in_(parsed_ids))
+    devices = q.all()
+    if not devices:
+        raise HTTPException(status_code=404, detail="No target devices found.")
+
+    adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
+    adb_hash = hash_device_token("adb-local")
+    sent_ids: list[int] = []
+    offline_ids: list[int] = []
+    reports: list[DeviceCheckReport] = []
+
+    for d in devices:
+        if d.device_token_hash != adb_hash:
+            offline_ids.append(d.id)
+            continue
+        await sio.emit("autocheck_progress", {"percent": 20, "stage": f"Installing APK on {d.device_name}...", "package_name": pkg})
+        inst = subprocess.run(
+            [adb_bin, "-s", d.device_uid, "install", "-r", "-d", str(apk_path)],
+            capture_output=True, text=True, timeout=90
+        )
+        if inst.returncode != 0 or "Success" not in (inst.stdout + inst.stderr):
+            offline_ids.append(d.id)
+            reports.append(
+                DeviceCheckReport(
+                    device_id=d.id, device_name=d.device_name, model=d.model,
+                    installed=False, launch_ok=False, ui_ok=False, stability_ok=False,
+                    status="failed", detail=f"APK install failed: {(inst.stdout + inst.stderr)[-200:]}",
+                )
+            )
+            continue
+
+        await sio.emit("autocheck_progress", {"percent": 50, "stage": f"Launching {pkg} on {d.device_name}...", "package_name": pkg})
+        subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-c"], capture_output=True, timeout=5)
+        launch_res = subprocess.run(
+            [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+            capture_output=True, text=True, timeout=10
+        )
+        time.sleep(1.5)
+        pid_l = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
+        launch_ok = launch_res.returncode == 0 and bool(pid_l.stdout.strip())
+
+        await sio.emit("autocheck_progress", {"percent": 75, "stage": f"Testing UI functions on {d.device_name}...", "package_name": pkg})
+        ui_res = subprocess.run(
+            [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "--throttle", "150", "--pct-touch", "60", "--pct-motion", "25", "--pct-nav", "15", "40"],
+            capture_output=True, text=True, timeout=25
+        )
+        pid_u = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
+        ui_ok = ui_res.returncode == 0 and bool(pid_u.stdout.strip())
+
+        await sio.emit("autocheck_progress", {"percent": 92, "stage": f"Checking logcat crashes on {d.device_name}...", "package_name": pkg})
+        lc = subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-d", "-t", "300"], capture_output=True, text=True, timeout=8)
+        pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
+        crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
+        anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
+        stability_ok = crashes == 0 and anrs == 0
+        all_ok = launch_ok and ui_ok and stability_ok
+        sent_ids.append(d.id)
+        reports.append(
+            DeviceCheckReport(
+                device_id=d.id, device_name=d.device_name, model=d.model,
+                installed=True, launch_ok=launch_ok, ui_ok=ui_ok, stability_ok=stability_ok,
+                crash_count=crashes, anr_count=anrs,
+                status="passed" if all_ok else "failed",
+                detail="APK installed, opened, and all checks passed." if all_ok else f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}",
+            )
+        )
+
+    summary = AutoCheckSummary(
+        package_name=pkg,
+        total_target_devices=len(devices),
+        installed_count=sum(1 for r in reports if r.installed),
+        checked_count=sum(1 for r in reports if r.installed),
+        passed_count=sum(1 for r in reports if r.status == "passed"),
+        failed_count=sum(1 for r in reports if r.status == "failed"),
+        device_reports=reports,
+    )
+    await sio.emit("autocheck_progress", {"percent": 100, "stage": "Completed!", "package_name": pkg})
+    return ControlDispatchResponse(
+        dispatched_count=len(sent_ids),
+        target_device_ids=sent_ids,
+        offline_device_ids=offline_ids,
+        action_type="check_app",
+        check_report=summary,
     )
 
 
