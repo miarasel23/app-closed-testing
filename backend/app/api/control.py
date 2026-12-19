@@ -1,0 +1,424 @@
+"""Dashboard summary, Remote Sessions, Synchronized Multi-Device Control, File Transfer, and Logs."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional
+import uuid
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.deps import get_current_user, log_activity, require_roles
+from app.models.core import (
+    ActivityLog,
+    DeviceCommand,
+    DeviceGroup,
+    FileTransfer,
+    ManagedDevice,
+    RemoteSession,
+    User,
+)
+from app.realtime.hub import hash_device_token, hub
+from app.schemas.control import (
+    ActivityLogResponse,
+    AutoCheckSummary,
+    ControlDispatchRequest,
+    ControlDispatchResponse,
+    DashboardSummaryResponse,
+    DeviceCheckReport,
+    SessionCreateRequest,
+    SessionResponse,
+)
+
+router = APIRouter(tags=["Remote Control, Sessions & Dashboard"])
+
+
+@router.get("/dashboard/summary", response_model=DashboardSummaryResponse)
+def get_dashboard_summary(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.api.devices import auto_sync_local_adb_devices
+    auto_sync_local_adb_devices(db, current_user.id)
+    dev_q = db.query(ManagedDevice).filter(ManagedDevice.deleted_at.is_(None))
+    grp_q = db.query(DeviceGroup)
+    sess_q = db.query(RemoteSession).filter(RemoteSession.status == "active")
+    cmd_q = db.query(DeviceCommand)
+
+    if "admin" not in current_user.role_names:
+        dev_q = dev_q.filter(ManagedDevice.owner_id == current_user.id)
+        grp_q = grp_q.filter(DeviceGroup.owner_id == current_user.id)
+        sess_q = sess_q.filter(RemoteSession.operator_id == current_user.id)
+        cmd_q = cmd_q.filter(DeviceCommand.operator_id == current_user.id)
+
+    total = dev_q.count()
+    online = dev_q.filter(ManagedDevice.connection_status == "online").count()
+    offline = total - online
+    return DashboardSummaryResponse(
+        total_registered_devices=total,
+        online_devices=online,
+        offline_devices=offline,
+        active_remote_sessions=sess_q.count(),
+        total_groups=grp_q.count(),
+        recent_commands_count=cmd_q.count(),
+    )
+
+
+@router.get("/webrtc/ice-servers")
+def get_ice_servers(current_user: User = Depends(get_current_user)):
+    """Return STUN/TURN ICE server configuration for cross-network WebRTC screen streaming."""
+    servers = [{"urls": [settings.STUN_URL]}]
+    if settings.TURN_URL:
+        turn_entry: dict = {"urls": [settings.TURN_URL]}
+        if settings.TURN_USERNAME:
+            turn_entry["username"] = settings.TURN_USERNAME
+        if settings.TURN_CREDENTIAL:
+            turn_entry["credential"] = settings.TURN_CREDENTIAL
+        servers.append(turn_entry)
+    return {"iceServers": servers}
+
+
+@router.post("/sessions", response_model=SessionResponse, status_code=201)
+def create_session(
+    payload: SessionCreateRequest,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    sess = RemoteSession(
+        session_uid=str(uuid.uuid4()),
+        operator_id=current_user.id,
+        control_mode=payload.control_mode,
+        target_device_ids_json=payload.target_device_ids,
+        master_device_id=payload.master_device_id,
+        status="active",
+    )
+    db.add(sess)
+    db.commit()
+    db.refresh(sess)
+    log_activity(
+        db,
+        user_id=current_user.id,
+        event_type="session.started",
+        message=f"Started {payload.control_mode} remote session ({sess.session_uid})",
+    )
+    return sess
+
+
+@router.get("/sessions", response_model=List[SessionResponse])
+def list_sessions(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(RemoteSession)
+    if "admin" not in current_user.role_names:
+        q = q.filter(RemoteSession.operator_id == current_user.id)
+    return q.order_by(RemoteSession.started_at.desc()).limit(50).all()
+
+
+@router.post("/sessions/{session_id}/end", response_model=SessionResponse)
+def end_session(
+    session_id: int,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    sess = db.query(RemoteSession).filter(RemoteSession.id == session_id).first()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    sess.status = "ended"
+    sess.ended_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(sess)
+    return sess
+
+
+@router.post("/control/dispatch", response_model=ControlDispatchResponse)
+async def dispatch_control_action(
+    payload: ControlDispatchRequest,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    """
+    Execute a control action on All Devices, Selected Devices, or a Single Device simultaneously.
+    """
+    q = db.query(ManagedDevice).filter(
+        ManagedDevice.deleted_at.is_(None),
+        ManagedDevice.is_authorized.is_(True),
+    )
+    if "admin" not in current_user.role_names:
+        q = q.filter(ManagedDevice.owner_id == current_user.id)
+
+    if payload.control_mode == "all":
+        devices = q.all()
+    elif payload.control_mode in {"selected", "single"}:
+        if not payload.target_device_ids:
+            raise HTTPException(status_code=400, detail="target_device_ids is required for selected/single mode.")
+        devices = q.filter(ManagedDevice.id.in_(payload.target_device_ids)).all()
+    else:
+        devices = []
+
+    if not devices:
+        raise HTTPException(status_code=404, detail="No authorized target devices found.")
+
+    command_ids: dict[int, int] = {}
+    for d in devices:
+        cmd = DeviceCommand(
+            session_id=payload.session_id,
+            operator_id=current_user.id,
+            device_id=d.id,
+            action_type=payload.action_type,
+            payload_json=payload.payload,
+            status="dispatched",
+        )
+        db.add(cmd)
+        db.flush()
+        command_ids[d.id] = cmd.id
+    db.commit()
+
+    target_ids = [d.id for d in devices]
+    ws_ids = [d.id for d in devices if hub.is_online(d.id)]
+    adb_devs = [d for d in devices if not hub.is_online(d.id) and d.device_token_hash == hash_device_token("adb-local")]
+
+    sent_ids, offline_ids = await hub.fan_out_command(
+        ws_ids, payload.action_type, payload.payload, command_ids=command_ids
+    )
+
+    check_report: Optional[AutoCheckSummary] = None
+    device_reports: List[DeviceCheckReport] = []
+    checked_pkg: Optional[str] = None
+
+    if adb_devs:
+        import re
+        import shutil
+        import subprocess
+        import time
+
+        adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
+        for d in adb_devs:
+            w = d.screen_width or 720
+            h = d.screen_height or 1600
+            cmd_args = None
+            if payload.action_type == "tap":
+                x = int(float(payload.payload.get("x_norm", 0.5)) * w)
+                y = int(float(payload.payload.get("y_norm", 0.5)) * h)
+                cmd_args = [adb_bin, "-s", d.device_uid, "shell", "input", "tap", str(x), str(y)]
+            elif payload.action_type == "swipe":
+                if "x1_norm" in payload.payload and "x2_norm" in payload.payload:
+                    coords = (
+                        int(float(payload.payload["x1_norm"]) * w),
+                        int(float(payload.payload["y1_norm"]) * h),
+                        int(float(payload.payload["x2_norm"]) * w),
+                        int(float(payload.payload["y2_norm"]) * h),
+                    )
+                else:
+                    dir_val = payload.payload.get("direction", "up")
+                    cx, cy = w // 2, h // 2
+                    coords = {
+                        "up": (cx, int(h * 0.75), cx, int(h * 0.25)),
+                        "down": (cx, int(h * 0.25), cx, int(h * 0.75)),
+                        "left": (int(w * 0.8), cy, int(w * 0.2), cy),
+                        "right": (int(w * 0.2), cy, int(w * 0.8), cy),
+                    }.get(dir_val, (cx, int(h * 0.7), cx, int(h * 0.3)))
+                cmd_args = [adb_bin, "-s", d.device_uid, "shell", "input", "swipe", *map(str, coords), "300"]
+            elif payload.action_type == "text":
+                txt = str(payload.payload.get("text", "")).replace(" ", "%s")
+                cmd_args = [adb_bin, "-s", d.device_uid, "shell", "input", "text", txt]
+            elif payload.action_type == "back":
+                cmd_args = [adb_bin, "-s", d.device_uid, "shell", "input", "keyevent", "4"]
+            elif payload.action_type == "home":
+                cmd_args = [adb_bin, "-s", d.device_uid, "shell", "input", "keyevent", "3"]
+            elif payload.action_type == "recents":
+                cmd_args = [adb_bin, "-s", d.device_uid, "shell", "input", "keyevent", "187"]
+            elif payload.action_type in {"launch_app", "check_app"}:
+                raw_pkg = str(payload.payload.get("package_name", "")).strip()
+                m_id = re.search(r"[?&]id=([a-zA-Z0-9_.]+)", raw_pkg)
+                m_test = re.search(r"/apps/testing/([a-zA-Z0-9_.]+)", raw_pkg)
+                pkg = m_id.group(1) if m_id else (m_test.group(1) if m_test else raw_pkg)
+                checked_pkg = pkg
+
+                installed = subprocess.run(
+                    [adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg],
+                    capture_output=True, text=True, timeout=6
+                )
+                if "package:" not in installed.stdout:
+                    subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"market://details?id={pkg}"],
+                        capture_output=True, text=True, timeout=8
+                    )
+                    offline_ids.append(d.id)
+                    if payload.action_type == "check_app":
+                        device_reports.append(
+                            DeviceCheckReport(
+                                device_id=d.id,
+                                device_name=d.device_name,
+                                model=d.model,
+                                installed=False,
+                                launch_ok=False,
+                                ui_ok=False,
+                                stability_ok=False,
+                                status="not_installed",
+                                detail="Not installed; opened Google Play Store on device.",
+                            )
+                        )
+                    continue
+
+                if payload.action_type == "launch_app":
+                    cmd_args = [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
+                else:
+                    # 1. Clear logcat & launch
+                    subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-c"], capture_output=True, timeout=5)
+                    launch_res = subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+                        capture_output=True, text=True, timeout=10
+                    )
+                    time.sleep(1.5)
+                    pid_after_launch = subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "pidof", pkg],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    launch_ok = launch_res.returncode == 0 and bool(pid_after_launch.stdout.strip())
+
+                    # 2. Exercise UI functions (40 touch/motion/nav events + scroll + back)
+                    ui_res = subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "--throttle", "150", "--pct-touch", "60", "--pct-motion", "25", "--pct-nav", "15", "40"],
+                        capture_output=True, text=True, timeout=25
+                    )
+                    pid_after_ui = subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "pidof", pkg],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    ui_ok = ui_res.returncode == 0 and bool(pid_after_ui.stdout.strip())
+
+                    # 3. Scan logcat for crashes/ANRs in this package
+                    lc = subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-d", "-t", "300"], capture_output=True, text=True, timeout=8)
+                    pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
+                    crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
+                    anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
+                    stability_ok = crashes == 0 and anrs == 0
+                    all_ok = launch_ok and ui_ok and stability_ok
+
+                    sent_ids.append(d.id)
+                    device_reports.append(
+                        DeviceCheckReport(
+                            device_id=d.id,
+                            device_name=d.device_name,
+                            model=d.model,
+                            installed=True,
+                            launch_ok=launch_ok,
+                            ui_ok=ui_ok,
+                            stability_ok=stability_ok,
+                            crash_count=crashes,
+                            anr_count=anrs,
+                            status="passed" if all_ok else "failed",
+                            detail="All launch, UI, and stability checks passed." if all_ok else f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}, anrs={anrs}",
+                        )
+                    )
+                    continue
+
+            if cmd_args:
+                res = subprocess.run(cmd_args, capture_output=True, text=True, timeout=10)
+                if res.returncode == 0:
+                    sent_ids.append(d.id)
+                else:
+                    offline_ids.append(d.id)
+            else:
+                sent_ids.append(d.id)
+
+    if payload.action_type == "check_app" and checked_pkg:
+        installed_cnt = sum(1 for r in device_reports if r.installed)
+        passed_cnt = sum(1 for r in device_reports if r.status == "passed")
+        failed_cnt = sum(1 for r in device_reports if r.status == "failed")
+        check_report = AutoCheckSummary(
+            package_name=checked_pkg,
+            total_target_devices=len(devices),
+            installed_count=installed_cnt,
+            checked_count=installed_cnt,
+            passed_count=passed_cnt,
+            failed_count=failed_cnt,
+            device_reports=device_reports,
+        )
+
+    for did in offline_ids:
+        db.query(DeviceCommand).filter(DeviceCommand.id == command_ids[did]).update({"status": "failed"})
+    db.commit()
+
+    log_activity(
+        db,
+        user_id=current_user.id,
+        event_type="control.dispatch",
+        message=f"Dispatched '{payload.action_type}' ({payload.control_mode}) to {len(sent_ids)} online device(s)",
+        metadata={"sent_ids": sent_ids, "offline_ids": offline_ids},
+    )
+
+    return ControlDispatchResponse(
+        dispatched_count=len(sent_ids),
+        target_device_ids=sent_ids,
+        offline_device_ids=offline_ids,
+        action_type=payload.action_type,
+        check_report=check_report,
+    )
+
+
+@router.post("/control/files/{device_id}")
+async def send_file_to_device(
+    device_id: int,
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Upload a file and request user-approved transfer to an authorized online device."""
+    dev = db.query(ManagedDevice).filter(ManagedDevice.id == device_id, ManagedDevice.deleted_at.is_(None)).first()
+    if not dev or not dev.is_authorized:
+        raise HTTPException(status_code=404, detail="Authorized device not found.")
+
+    raw = await file.read()
+    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    if len(raw) == 0 or len(raw) > max_bytes:
+        raise HTTPException(status_code=400, detail="Invalid file size.")
+
+    safe_name = Path(file.filename or "transfer.bin").name
+    key = f"transfers/dev_{dev.id}/{uuid.uuid4().hex}_{safe_name}"
+    target = (settings.storage_root / key).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw)
+
+    ft = FileTransfer(
+        device_id=dev.id,
+        uploaded_by=current_user.id,
+        file_name=safe_name,
+        file_size_bytes=len(raw),
+        storage_key=key,
+        status="pending_permission",
+    )
+    db.add(ft)
+    db.commit()
+    db.refresh(ft)
+
+    await hub.send_to_device(
+        dev.id,
+        {
+            "type": "file_transfer_request",
+            "transfer_id": ft.id,
+            "file_name": ft.file_name,
+            "file_size_bytes": ft.file_size_bytes,
+            "download_path": f"/api/control/files/download/{ft.id}",
+        },
+    )
+    log_activity(
+        db,
+        user_id=current_user.id,
+        device_id=dev.id,
+        event_type="file_transfer.requested",
+        message=f"Requested file transfer '{safe_name}' to {dev.device_name}",
+    )
+    return {"transfer_id": ft.id, "file_name": ft.file_name, "status": ft.status}
+
+
+@router.get("/logs", response_model=List[ActivityLogResponse])
+def list_activity_logs(
+    device_id: Optional[int] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    q = db.query(ActivityLog)
+    if "admin" not in current_user.role_names:
+        q = q.filter(ActivityLog.user_id == current_user.id)
+    if device_id is not None:
+        q = q.filter(ActivityLog.device_id == device_id)
+    return q.order_by(ActivityLog.created_at.desc()).limit(limit).all()

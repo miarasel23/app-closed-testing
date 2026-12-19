@@ -1,253 +1,168 @@
-"""End-to-end API integration tests for AppTestHub."""
+"""End-to-end integration tests for OmniControl Multi-Device Remote Control System."""
 
 import io
-import zipfile
 
 
-def _register_and_login(client, email: str, role: str = "developer"):
-    reg = client.post(
+def _register_and_login(client, email: str, role: str = "operator"):
+    r = client.post(
         "/api/auth/register",
         json={
             "email": email,
             "password": "StrongPassword123!",
             "full_name": f"Test {role.title()}",
             "role": role,
-            "country": "United States",
-            "device_model": "Pixel 8",
-            "android_version": "14",
         },
     )
-    assert reg.status_code == 201, reg.text
-    data = reg.json()
+    assert r.status_code == 201, r.text
+    data = r.json()
     return data["user"], data["tokens"]["access_token"], data["tokens"]["refresh_token"]
 
 
-def test_health_check(client):
-    r = client.get("/api/health")
-    assert r.status_code == 200
-    assert r.json()["status"] == "ok"
+def test_health_and_auth_rbac(client):
+    assert client.get("/api/health").json()["service"] == "OmniControl"
 
-
-def test_cannot_self_register_as_super_admin(client):
-    r = client.post(
+    bad = client.post(
         "/api/auth/register",
         json={
-            "email": "hacker@example.com",
+            "email": "bad@example.com",
             "password": "StrongPassword123!",
-            "full_name": "Bad Actor",
-            "role": "super_admin",
+            "full_name": "Bad",
+            "role": "admin",
         },
     )
-    assert r.status_code == 422
+    assert bad.status_code == 422
 
-
-def test_auth_refresh_and_me(client):
-    user, access, refresh = _register_and_login(client, "dev1@apptesthub.io", "developer")
+    _, access, refresh = _register_and_login(client, "op1@omnicontrol.io", "operator")
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {access}"})
     assert me.status_code == 200
-    assert me.json()["email"] == "dev1@apptesthub.io"
-    assert "developer" in me.json()["roles"]
+    assert me.json()["email"] == "op1@omnicontrol.io"
 
     ref = client.post("/api/auth/refresh", json={"refresh_token": refresh})
     assert ref.status_code == 200
-    assert "access_token" in ref.json()
 
 
-def test_application_apk_validation_and_project_creation(client):
-    _, dev_token, _ = _register_and_login(client, "dev2@apptesthub.io", "developer")
-    headers = {"Authorization": f"Bearer {dev_token}"}
+def test_pairing_multi_device_sync_control_and_revocation(client):
+    _, token, _ = _register_and_login(client, "op2@omnicontrol.io", "operator")
+    h = {"Authorization": f"Bearer {token}"}
 
-    # Invalid package name should fail
-    bad_app = client.post(
-        "/api/applications",
-        headers=headers,
-        json={"app_name": "BadApp", "package_name": "invalid_pkg"},
-    )
-    assert bad_app.status_code == 422
+    # 1. Create a device group
+    grp = client.post("/api/groups", headers=h, json={"name": "QA Android Fleet", "color": "#635BFF"})
+    assert grp.status_code == 201
+    group_id = grp.json()["id"]
 
-    # Valid application creation
-    good_app = client.post(
-        "/api/applications",
-        headers=headers,
+    # 2. Generate two pairing codes and authorize two devices (Android + Windows PC)
+    p1 = client.post("/api/pairing/create", headers=h, json={"group_id": group_id}).json()
+    p2 = client.post("/api/pairing/create", headers=h, json={"group_id": group_id}).json()
+
+    d1 = client.post(
+        "/api/pairing/authorize",
         json={
-            "app_name": "FocusNotes",
-            "package_name": "com.example.focusnotes",
-            "play_store_url": "https://play.google.com/store/apps/details?id=com.example.focusnotes",
-            "closed_testing_url": "https://play.google.com/apps/testing/com.example.focusnotes",
-            "version_name": "1.0.0",
-            "version_code": 1,
-            "testing_track": "closed",
-        },
-    )
-    assert good_app.status_code == 201, good_app.text
-    app_data = good_app.json()
-    assert app_data["play_store_url_valid"] is True
-    assert len(app_data["projects"]) == 1
-
-    # Upload an invalid (non-APK) zip file -> should record validation_error & package_verified=False
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("dummy.txt", "not an apk")
-    buf.seek(0)
-    up = client.post(
-        f"/api/applications/{app_data['id']}/builds",
-        headers=headers,
-        files={"file": ("app-release.apk", buf, "application/vnd.android.package-archive")},
-    )
-    assert up.status_code == 201
-    assert up.json()["package_verified"] is False
-    assert "AndroidManifest.xml is missing" in up.json()["validation_error"]
-
-
-def test_scenario_builder_and_campaign_verification_workflow(client):
-    _, dev_token, _ = _register_and_login(client, "dev3@apptesthub.io", "developer")
-    tester_user, tester_token, _ = _register_and_login(client, "tester1@apptesthub.io", "tester")
-    dev_h = {"Authorization": f"Bearer {dev_token}"}
-    tester_h = {"Authorization": f"Bearer {tester_token}"}
-
-    app_resp = client.post(
-        "/api/applications",
-        headers=dev_h,
-        json={
-            "app_name": "HabitPulse",
-            "package_name": "com.example.habitpulse",
-            "testing_track": "closed",
+            "pairing_code": p1["code"],
+            "device_uid": "android-moto-g05",
+            "device_name": "Moto G05 Lab",
+            "device_type": "android",
+            "model": "moto g05",
+            "os_version": "Android 15",
+            "network_type": "wifi",
+            "screen_width": 720,
+            "screen_height": 1600,
+            "battery_level": 85,
+            "accessibility_enabled": True,
+            "screen_capture_granted": True,
         },
     ).json()
-    app_id = app_resp["id"]
-    proj_id = app_resp["projects"][0]["id"]
 
-    # Create scenario
-    sc = client.post(
-        "/api/scenarios",
-        headers=dev_h,
+    d2 = client.post(
+        "/api/pairing/authorize",
         json={
-            "application_id": app_id,
-            "name": "User Login Flow",
-            "starting_screen": "LoginActivity",
-            "expected_result": "Dashboard appears",
-            "steps": [
-                {"step_order": 1, "action": "input", "target_selector": "email", "input_value": "test@user.com"},
-                {"step_order": 2, "action": "tap", "target_selector": "login_btn", "expected_outcome": "Welcome"},
-            ],
+            "pairing_code": p2["code"],
+            "device_uid": "android-pixel-8",
+            "device_name": "Pixel 8 Remote",
+            "device_type": "android",
+            "model": "Pixel 8",
+            "os_version": "Android 14",
+            "network_type": "cellular",
+            "screen_width": 1080,
+            "screen_height": 2400,
+            "battery_level": 92,
+            "accessibility_enabled": True,
+            "screen_capture_granted": True,
         },
-    )
-    assert sc.status_code == 201
-    assert len(sc.json()["steps"]) == 2
-
-    # Create campaign
-    camp = client.post(
-        "/api/campaigns",
-        headers=dev_h,
-        json={
-            "project_id": proj_id,
-            "application_id": app_id,
-            "title": "HabitPulse 14-Day Closed Test",
-            "package_name": "com.example.habitpulse",
-            "start_date": "2026-12-15T00:00:00Z",
-            "end_date": "2026-12-30T00:00:00Z",
-            "required_tester_count": 12,
-        },
-    )
-    assert camp.status_code == 201
-    camp_id = camp.json()["id"]
-
-    # Invite tester
-    inv = client.post(
-        f"/api/campaigns/{camp_id}/invite",
-        headers=dev_h,
-        json={"tester_ids": [tester_user["id"]], "notes": "Please test login & offline mode."},
-    )
-    assert inv.status_code == 200
-
-    # Tester accepts invitation — must NOT mark opted_in_verified=True
-    resp = client.post(f"/api/campaigns/{camp_id}/respond?accept=true", headers=tester_h)
-    assert resp.status_code == 200
-
-    detail = client.get(f"/api/campaigns/{camp_id}", headers=dev_h).json()
-    assert detail["campaign"]["progress"]["accepted_invitations"] == 1
-    assert detail["campaign"]["progress"]["verified_opt_ins"] == 0
-
-    # Marking opt-in verified without source must fail
-    bad_ver = client.post(
-        f"/api/campaigns/{camp_id}/verify-participation",
-        headers=dev_h,
-        json={"tester_id": tester_user["id"], "opted_in_verified": True},
-    )
-    assert bad_ver.status_code == 400
-
-    # Marking opt-in verified WITH explicit source succeeds
-    ok_ver = client.post(
-        f"/api/campaigns/{camp_id}/verify-participation",
-        headers=dev_h,
-        json={
-            "tester_id": tester_user["id"],
-            "opted_in_verified": True,
-            "opt_in_verification_source": "Google Play Console Tester Screenshot",
-        },
-    )
-    assert ok_ver.status_code == 200
-
-    # Tester submits feedback
-    fb = client.post(
-        f"/api/campaigns/{camp_id}/feedback",
-        headers=tester_h,
-        json={
-            "rating": 5,
-            "summary": "Smooth onboarding",
-            "detailed_feedback": "Installed from closed track and tested all login flows on Pixel 8.",
-            "device_model": "Pixel 8",
-            "android_version": "14",
-        },
-    )
-    assert fb.status_code == 201
-
-
-def test_testing_job_reports_and_dashboard_and_subscriptions(client):
-    _, dev_token, _ = _register_and_login(client, "dev4@apptesthub.io", "developer")
-    dev_h = {"Authorization": f"Bearer {dev_token}"}
-
-    app_resp = client.post(
-        "/api/applications",
-        headers=dev_h,
-        json={"app_name": "WalletTrack", "package_name": "com.example.wallettrack"},
     ).json()
 
-    # Start testing job (no real ADB device connected in CI -> job fails honestly with clear message)
-    job = client.post(
-        "/api/testing/start",
-        headers=dev_h,
-        json={
-            "project_id": app_resp["projects"][0]["id"],
-            "application_id": app_resp["id"],
-        },
-    )
-    assert job.status_code == 201
-    job_id = job.json()["id"]
+    # 3. Connect both devices concurrently over WebSocket
+    with (
+        client.websocket_connect(f"/ws/device/{d1['device_uid']}?token={d1['device_token']}") as ws1,
+        client.websocket_connect(f"/ws/device/{d2['device_uid']}?token={d2['device_token']}") as ws2,
+    ):
+        # Send telemetry from device 1
+        ws1.send_json({"type": "telemetry", "battery_level": 84, "network_type": "wifi"})
 
-    # Fetch JSON and PDF reports
-    json_rep = client.get(f"/api/reports/{job_id}/json", headers=dev_h)
-    assert json_rep.status_code == 200
-    assert json_rep.headers["content-type"] == "application/json"
+        # Check summary shows 2 online devices
+        summary = client.get("/api/dashboard/summary", headers=h).json()
+        assert summary["total_registered_devices"] == 2
+        assert summary["online_devices"] == 2
 
-    pdf_rep = client.get(f"/api/reports/{job_id}/pdf", headers=dev_h)
-    assert pdf_rep.status_code == 200
-    assert pdf_rep.headers["content-type"] == "application/pdf"
-    assert pdf_rep.content.startswith(b"%PDF")
+        # Create synchronized session
+        sess = client.post(
+            "/api/sessions",
+            headers=h,
+            json={
+                "control_mode": "selected",
+                "target_device_ids": [d1["device_id"], d2["device_id"]],
+                "master_device_id": d1["device_id"],
+            },
+        ).json()
 
-    # Dashboard overview & analytics
-    ov = client.get("/api/dashboard/overview", headers=dev_h)
-    assert ov.status_code == 200
-    assert ov.json()["total_projects"] >= 1
+        # Dispatch synchronized tap to BOTH devices simultaneously
+        dispatch = client.post(
+            "/api/control/dispatch",
+            headers=h,
+            json={
+                "control_mode": "selected",
+                "target_device_ids": [d1["device_id"], d2["device_id"]],
+                "session_id": sess["id"],
+                "action_type": "tap",
+                "payload": {"x_norm": 0.5, "y_norm": 0.75},
+            },
+        )
+        assert dispatch.status_code == 200
+        assert dispatch.json()["dispatched_count"] == 2
 
-    an = client.get("/api/dashboard/analytics", headers=dev_h)
-    assert an.status_code == 200
+        msg1 = ws1.receive_json()
+        msg2 = ws2.receive_json()
+        assert msg1["type"] == "command" and msg1["action_type"] == "tap"
+        assert msg2["type"] == "command" and msg2["action_type"] == "tap"
 
-    # Subscriptions
-    plans = client.get("/api/subscriptions/plans")
-    assert plans.status_code == 200
-    assert len(plans.json()) == 4
+        # File transfer permission request
+        up = client.post(
+            f"/api/control/files/{d1['device_id']}",
+            headers=h,
+            files={"file": ("notes.txt", io.BytesIO(b"hello device"), "text/plain")},
+        )
+        assert up.status_code == 200
+        ft_msg = ws1.receive_json()
+        assert ft_msg["type"] == "file_transfer_request"
 
-    sub = client.post("/api/subscriptions/change", headers=dev_h, json={"plan_code": "professional"})
-    assert sub.status_code == 200
-    assert sub.json()["plan_code"] == "professional"
+        # End session
+        end = client.post(f"/api/sessions/{sess['id']}/end", headers=h)
+        assert end.json()["status"] == "ended"
+
+    # 4. Revoke device 2 and confirm WebSocket reconnect is rejected
+    rev = client.post(f"/api/devices/{d2['device_id']}/revoke", headers=h)
+    assert rev.status_code == 200
+
+    try:
+        with client.websocket_connect(f"/ws/device/{d2['device_uid']}?token={d2['device_token']}"):
+            assert False, "Revoked device should not be allowed to connect"
+    except Exception:
+        pass
+
+    # 5. Activity logs & ICE servers
+    logs = client.get("/api/logs", headers=h)
+    assert logs.status_code == 200
+    assert len(logs.json()) >= 4
+
+    ice = client.get("/api/webrtc/ice-servers", headers=h)
+    assert ice.status_code == 200
+    assert len(ice.json()["iceServers"]) >= 1

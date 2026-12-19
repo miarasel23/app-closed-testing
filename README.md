@@ -1,60 +1,36 @@
-# AppTestHub — Android Automated Testing & Closed Testing Management Platform
+# OmniControl — Multi-Device Remote Control & Management System
 
-AppTestHub is a production-ready SaaS platform for Android developers and QA teams to run automated Android tests (via ADB & Appium UIAutomator2), manage real human testers for Google Play closed testing campaigns, monitor executions in real time with Socket.IO, and generate PDF/JSON test reports.
+OmniControl is a secure, real-time Multi-Device Remote Control and Management System that lets you connect multiple authorized Android devices and PCs across any Wi-Fi or mobile data network to one central web console and control them **simultaneously (Master Sync Mode)** or **individually**.
 
-> **Policy & Integrity Guarantee:** AppTestHub never generates fake Google Play tester opt-ins, simulated test results, or artificial engagement. Google Play Console remains the authoritative source for official closed testing eligibility and release status.
+## Components
 
-## Architecture
+1. **Central Web Dashboard (`frontend/`)**: Next.js, React, Tailwind CSS, Zustand, Socket.IO Client.
+   - Central Dashboard (`/dashboard`): Total, online, offline devices, active sessions, groups, and live device cards.
+   - Master & Synchronized Control (`/control`): Switch between **All Devices**, **Selected Devices**, and **Single Device** modes; click, swipe, type, launch apps, capture screenshots, sync clipboard, and view live screens.
+   - Devices & Groups (`/devices`): Group management, file transfer requests, instant disconnect, and token revocation.
+   - Pairing (`/pairing`): Generate 6-digit pairing codes & QR payloads.
+   - Activity Logs (`/logs`): Connection, command, and security audit trail.
+2. **Backend Control Server (`backend/`)**: FastAPI, WebSockets (`/ws/device/{device_uid}`), Socket.IO, SQLAlchemy + Alembic, JWT + RBAC, WebRTC STUN/TURN ICE config.
+3. **Native Android Kotlin Agent (`android-agent/`)**:
+   - Explicit 6-digit pairing & per-device token authentication.
+   - Outbound `OkHttp` WebSocket foreground service (`RemoteControlService`) with automatic reconnection across Wi-Fi / 4G / 5G network changes.
+   - User-consented `AccessibilityService` (`RemoteInputAccessibilityService`) for remote tap, swipe, typing, and navigation.
+   - User-consented `MediaProjection` (`ScreenCaptureManager`) for live screen streaming.
+4. **PC Agent (`pc-agent/agent.py`)**: Cross-platform Python agent for Windows/macOS/Linux PCs.
+5. **Infrastructure (`docker-compose.yml`, `infra/`)**: MySQL 8.0, Redis 7, Coturn STUN/TURN server, Nginx WebSocket/Socket.IO reverse proxy.
 
-- **Frontend (`frontend/`)**: Next.js 15+, React 19, TypeScript, Tailwind CSS, Zustand, Recharts, Socket.IO Client
-- **Backend (`backend/`)**: Python FastAPI, SQLAlchemy 2.0, Alembic Migrations, MySQL 8.0 (SQLite supported for local tests), Redis, Celery, Socket.IO, ReportLab (PDF), Androguard (APK inspection)
-- **Android Automation (`backend/app/automation/`)**: ADB CLI wrapper, Appium UIAutomator2 scenario runner, Celery worker pipeline
-- **Infrastructure (`infra/`, `docker-compose.yml`)**: Docker Compose, Nginx reverse proxy, Supervisor process configs
+## Local Quickstart
 
-## Local Installation Guide
-
-### 1. Backend Setup
 ```bash
+# Backend
 cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-# Edit .env with your MySQL / Redis credentials (or use sqlite:///./apptesthub_dev.db for quick local start)
-alembic upgrade head
-uvicorn app.main:app --reload --port 8000
-```
+.venv/bin/alembic upgrade head
+.venv/bin/python scripts/create_admin.py --email admin@omnicontrol.io --password "Admin@123456" --role admin
+.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 
-API interactive documentation is available at `http://localhost:8000/api/docs`.
-
-### 2. Celery Worker & Appium (for Android Automation)
-```bash
-cd backend
-source .venv/bin/activate
-celery -A app.automation.celery_app:celery_app worker --loglevel=info
-```
-Ensure `adb` and an Android emulator or physical USB-debugging device are connected (`adb devices`), and Appium 2 (`appium --allow-insecure adb_shell`) is running on port `4723` for UIAutomator2 scenario execution.
-
-### 3. Frontend Setup
-```bash
+# Frontend
 cd frontend
-cp .env.example .env.local
-npm install
 npm run dev
 ```
-Open `http://localhost:3000`.
 
-### 4. Running Automated Tests
-```bash
-cd backend
-.venv/bin/pytest -v
-```
-
-## Production Deployment Guide (Ubuntu VPS + CloudPanel + Nginx)
-
-1. Provision MySQL 8.0 database `apptesthub` and Redis server on your Ubuntu VPS.
-2. Clone the repository to `/opt/apptesthub`, create `backend/.env` and `frontend/.env.local` with production URLs and a strong `SECRET_KEY`.
-3. Run database migrations: `cd /opt/apptesthub/backend && .venv/bin/alembic upgrade head`.
-4. Build the Next.js frontend: `cd /opt/apptesthub/frontend && npm ci && npm run build`.
-5. Install Supervisor config from `infra/supervisor/apptesthub.conf` and reload `supervisorctl`.
-6. Configure Nginx / CloudPanel vhost using `infra/nginx/apptesthub.conf` with SSL/HTTPS via Let's Encrypt.
+Open http://localhost:3000 (Admin: `admin@omnicontrol.io` / `Admin@123456`).

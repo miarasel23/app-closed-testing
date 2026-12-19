@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import hash_password
 from app.core.seed import seed_defaults
-from app.models.user import Role, User, UserRole
+from app.models.core import Role, User, UserRole
 
 
 def create_admin_user(email: str, password: str, full_name: str, role_name: str = "super_admin") -> None:
@@ -25,7 +25,6 @@ def create_admin_user(email: str, password: str, full_name: str, role_name: str 
                 password_hash=hash_password(password),
                 full_name=full_name,
                 is_active=True,
-                is_verified=True,
             )
             db.add(user)
             db.flush()
@@ -56,6 +55,6 @@ if __name__ == "__main__":
     parser.add_argument("--email", required=True)
     parser.add_argument("--password", required=True)
     parser.add_argument("--name", default="Platform Super Admin")
-    parser.add_argument("--role", default="super_admin", choices=["admin", "super_admin"])
+    parser.add_argument("--role", default="admin", choices=["admin", "operator"])
     args = parser.parse_args()
     create_admin_user(args.email, args.password, args.name, args.role)

@@ -1,4 +1,4 @@
-"""Socket.IO async server for live test execution monitoring."""
+"""Socket.IO async server for live dashboard updates, WebRTC signaling, and ADB screen streaming."""
 
 import socketio
 
@@ -16,19 +16,39 @@ async def connect(sid, environ, auth):
 
 
 @sio.event
-async def join_job(sid, data):
-    job_id = data.get("job_id") if isinstance(data, dict) else None
-    if job_id:
-        await sio.enter_room(sid, f"job_{job_id}")
+async def start_adb_stream(sid, data):
+    if not isinstance(data, dict):
+        return
+    ids = data.get("device_ids") or []
+    if ids:
+        from app.realtime.adb_streamer import ensure_adb_streams
+
+        await ensure_adb_streams(sid, [int(i) for i in ids])
 
 
 @sio.event
-async def leave_job(sid, data):
-    job_id = data.get("job_id") if isinstance(data, dict) else None
-    if job_id:
-        await sio.leave_room(sid, f"job_{job_id}")
+async def webrtc_signal(sid, data):
+    """Relay WebRTC offer/answer/ICE from dashboard operator to target device WebSocket."""
+    if not isinstance(data, dict):
+        return
+    device_id = data.get("device_id")
+    if not device_id:
+        return
+    from app.realtime.hub import hub
+
+    await hub.send_to_device(
+        int(device_id),
+        {
+            "type": "webrtc_signal",
+            "signal_type": data.get("signal_type"),
+            "sdp": data.get("sdp"),
+            "candidate": data.get("candidate"),
+        },
+    )
 
 
 @sio.event
 async def disconnect(sid):
-    pass
+    from app.realtime.adb_streamer import remove_watcher
+
+    remove_watcher(sid)

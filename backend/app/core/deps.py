@@ -1,8 +1,8 @@
-"""FastAPI dependencies: authentication, RBAC permissions, rate limiting, and audit logging."""
+"""FastAPI dependencies: authentication, RBAC permissions, rate limiting, and activity logging."""
 
 from collections import defaultdict
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Optional
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -11,17 +11,13 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import decode_token
-from app.models.platform import AuditLog
-from app.models.user import User, UserRole
+from app.models.core import ActivityLog, User, UserRole
 
 bearer_scheme = HTTPBearer(auto_error=False)
-
-# Simple in-memory sliding-window rate limiter (uses Redis if available in production)
 _rate_limit_buckets: dict[str, list[float]] = defaultdict(list)
 
 
 def rate_limiter(request: Request) -> None:
-    """Enforce per-IP rate limiting."""
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
     window_start = now - 60.0
@@ -29,7 +25,7 @@ def rate_limiter(request: Request) -> None:
     if len(bucket) >= settings.RATE_LIMIT_REQUESTS_PER_MINUTE:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded. Please try again shortly.",
+            detail="Rate limit exceeded.",
         )
     bucket.append(now)
     _rate_limit_buckets[client_ip] = bucket
@@ -39,12 +35,10 @@ def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    """Authenticate the request via Bearer JWT and return the active User."""
     if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication credentials were not provided.",
-            headers={"WWW-Authenticate": "Bearer"},
+            detail="Authentication credentials required.",
         )
 
     payload = decode_token(credentials.credentials)
@@ -52,16 +46,12 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired access token.",
-            headers={"WWW-Authenticate": "Bearer"},
         )
 
     try:
         user_id = int(payload["sub"])
     except (KeyError, ValueError, TypeError):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token subject.",
-        )
+        raise HTTPException(status_code=401, detail="Invalid token subject.")
 
     user = (
         db.query(User)
@@ -70,19 +60,14 @@ def get_current_user(
         .first()
     )
     if not user or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User account is inactive or does not exist.",
-        )
+        raise HTTPException(status_code=401, detail="User account inactive or missing.")
     return user
 
 
 def require_roles(*allowed_roles: str) -> Callable[[User], User]:
-    """Dependency factory enforcing that the current user has at least one allowed role."""
-
     def _checker(current_user: User = Depends(get_current_user)) -> User:
         user_roles = set(current_user.role_names)
-        if "super_admin" in user_roles:
+        if "admin" in user_roles:
             return current_user
         if not user_roles.intersection(allowed_roles):
             raise HTTPException(
@@ -94,24 +79,25 @@ def require_roles(*allowed_roles: str) -> Callable[[User], User]:
     return _checker
 
 
-def record_audit_log(
+def log_activity(
     db: Session,
     *,
-    user_id: Optional[int],
-    action: str,
-    resource_type: str,
-    resource_id: Optional[str] = None,
+    event_type: str,
+    message: str,
+    user_id: Optional[int] = None,
+    device_id: Optional[int] = None,
     ip_address: Optional[str] = None,
-    details: Optional[dict] = None,
-) -> None:
-    """Persist an audit log entry."""
-    entry = AuditLog(
+    metadata: Optional[dict] = None,
+) -> ActivityLog:
+    entry = ActivityLog(
         user_id=user_id,
-        action=action,
-        resource_type=resource_type,
-        resource_id=str(resource_id) if resource_id is not None else None,
+        device_id=device_id,
+        event_type=event_type,
+        message=message,
         ip_address=ip_address,
-        details_json=details,
+        metadata_json=metadata,
     )
     db.add(entry)
     db.commit()
+    db.refresh(entry)
+    return entry

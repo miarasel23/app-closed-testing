@@ -15,7 +15,10 @@ frontend/out/
 frontend/.env.local
 npm-debug.log*
 
-# OS / IDE
+# OS / IDE / Android Build
 .DS_Store
 .vscode/
 .idea/
+android-agent/.gradle/
+android-agent/build/
+android-agent/app/build/

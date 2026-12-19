@@ -1,4 +1,4 @@
-"""Application configuration loaded from environment variables."""
+"""Application configuration for Multi-Device Remote Control & Management System."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -9,8 +9,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Centralized settings for AppTestHub backend."""
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -18,27 +16,18 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    APP_NAME: str = "AppTestHub"
+    APP_NAME: str = "OmniControl"
     APP_ENV: str = "development"
     DEBUG: bool = True
     API_V1_PREFIX: str = "/api"
 
-    # Security & JWT
     SECRET_KEY: str = "dev-insecure-secret-key-change-in-production-64-chars-minimum"
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
-    # Database
-    DATABASE_URL: str = "sqlite:///./apptesthub_dev.db"
-
-    # Redis & Celery
+    DATABASE_URL: str = "sqlite:///./omnicontrol_dev.db"
     REDIS_URL: str = "redis://localhost:6379/0"
-    CELERY_BROKER_URL: str = "redis://localhost:6379/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
-    CELERY_TASK_ALWAYS_EAGER: bool = False
-
-    # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
     @field_validator("CORS_ORIGINS", mode="before")
@@ -56,31 +45,15 @@ class Settings(BaseSettings):
             return [str(i) for i in v]
         return ["http://localhost:3000"]
 
-    # File Storage
-    STORAGE_BACKEND: str = "local"  # "local" or "s3"
+    # WebRTC STUN/TURN for remote access across different Wi-Fi & mobile networks
+    STUN_URL: str = "stun:stun.l.google.com:19302"
+    TURN_URL: str = ""
+    TURN_USERNAME: str = ""
+    TURN_CREDENTIAL: str = ""
+
     LOCAL_STORAGE_PATH: str = "./storage"
-    MAX_UPLOAD_SIZE_MB: int = 250
-    S3_BUCKET: str = ""
-    S3_REGION: str = "us-east-1"
-    S3_ENDPOINT_URL: str = ""
-    S3_ACCESS_KEY_ID: str = ""
-    S3_SECRET_ACCESS_KEY: str = ""
-
-    # Android Automation
-    ADB_PATH: str = "adb"
-    APPIUM_SERVER_URL: str = "http://127.0.0.1:4723"
-    TEST_JOB_TIMEOUT_SECONDS: int = 600
-
-    # SMTP Email
-    SMTP_HOST: str = ""
-    SMTP_PORT: int = 587
-    SMTP_USER: str = ""
-    SMTP_PASSWORD: str = ""
-    SMTP_FROM_EMAIL: str = "noreply@apptesthub.io"
-    SMTP_TLS: bool = True
-
-    # Rate Limiting
-    RATE_LIMIT_REQUESTS_PER_MINUTE: int = 120
+    MAX_UPLOAD_SIZE_MB: int = 100
+    RATE_LIMIT_REQUESTS_PER_MINUTE: int = 180
 
     @property
     def storage_root(self) -> Path:

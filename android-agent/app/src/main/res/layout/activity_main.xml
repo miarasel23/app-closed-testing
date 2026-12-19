@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="20dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="OmniControl Device Agent"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="8dp" />
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Status: Disconnected (Explicit pairing required)"
+            android:layout_marginBottom="16dp" />
+
+        <Button
+            android:id="@+id/scanQrBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Scan QR Code to Auto-Connect"
+            android:layout_marginBottom="12dp" />
+
+        <EditText
+            android:id="@+id/serverUrlInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Server URL (e.g. https://control.yourdomain.com)"
+            android:inputType="textUri"
+            android:layout_marginBottom="12dp" />
+
+        <EditText
+            android:id="@+id/pairingCodeInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="6-Digit Pairing Code"
+            android:inputType="number"
+            android:layout_marginBottom="16dp" />
+
+        <Button
+            android:id="@+id/pairConnectBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Authorize &amp; Connect"
+            android:layout_marginBottom="12dp" />
+
+        <Button
+            android:id="@+id/enableAccessibilityBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1. Enable Accessibility Control Permission"
+            android:layout_marginBottom="8dp" />
+
+        <Button
+            android:id="@+id/enableScreenShareBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="2. Grant Screen Streaming Permission"
+            android:layout_marginBottom="8dp" />
+
+        <Button
+            android:id="@+id/disconnectBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Disconnect Session" />
+    </LinearLayout>
+</ScrollView>

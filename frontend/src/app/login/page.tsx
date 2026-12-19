@@ -27,7 +27,7 @@ export default function LoginPage() {
         body: JSON.stringify({ email, password }),
       });
       setAuth(res.user, res.tokens.access_token, res.tokens.refresh_token);
-      addToast("Signed in successfully", "success");
+      addToast("Signed in to OmniControl", "success");
       router.push("/dashboard");
     } catch (err: unknown) {
       addToast(err instanceof Error ? err.message : "Login failed", "error");
@@ -41,9 +41,9 @@ export default function LoginPage() {
       <div className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-8 shadow-sm">
         <div className="flex items-center gap-2.5 font-bold text-xl mb-6">
           <span className="h-8 w-8 rounded-lg bg-[#635BFF] text-white flex items-center justify-center text-sm">
-            AT
+            OC
           </span>
-          <span>Sign in to AppTestHub</span>
+          <span>Sign in to OmniControl</span>
         </div>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
@@ -54,7 +54,7 @@ export default function LoginPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-sm"
-              placeholder="developer@company.com"
+              placeholder="admin@omnicontrol.io"
             />
           </div>
           <div>
@@ -65,7 +65,6 @@ export default function LoginPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-sm"
-              placeholder="••••••••"
             />
           </div>
           <button
@@ -77,9 +76,9 @@ export default function LoginPage() {
           </button>
         </form>
         <p className="mt-5 text-sm text-center text-[var(--text-muted)]">
-          Don&apos;t have an account?{" "}
+          Need an account?{" "}
           <Link href="/register" className="text-[#635BFF] font-medium hover:underline">
-            Create account
+            Register
           </Link>
         </p>
       </div>
