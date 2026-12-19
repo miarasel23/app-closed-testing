@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     MAX_UPLOAD_SIZE_MB: int = 100
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 180
 
+    # Small Local AI Model (Ollama)
+    OLLAMA_URL: str = "http://127.0.0.1:11434"
+    OLLAMA_MODEL: str = "qwen2.5:3b"
+
     @property
     def storage_root(self) -> Path:
         path = Path(self.LOCAL_STORAGE_PATH).resolve()

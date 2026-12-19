@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Bot,
   Camera,
   Clipboard,
   Home,
@@ -72,6 +73,11 @@ export default function MasterControlPage() {
   const [apkFile, setApkFile] = useState<File | null>(null);
   const [checkingApk, setCheckingApk] = useState(false);
   const [progress, setProgress] = useState<{ percent: number; stage: string } | null>(null);
+  const [aiGoal, setAiGoal] = useState("Explore all screens, test buttons, and check for crashes");
+  const [aiModel, setAiModel] = useState("qwen2.5:3b");
+  const [aiOnline, setAiOnline] = useState<boolean | null>(null);
+  const [aiRunning, setAiRunning] = useState(false);
+  const [aiSteps, setAiSteps] = useState<{ step: number; action: string; thought: string }[]>([]);
   const socketRef = useRef<Socket | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -104,6 +110,16 @@ export default function MasterControlPage() {
     socket.on("autocheck_progress", (p: { percent: number; stage: string }) => {
       setProgress(p);
     });
+    socket.on("ai_agent_step", (s: { step: number; action: string; thought: string }) => {
+      setAiSteps((prev) => [...prev, s]);
+    });
+
+    apiFetch<{ ollama_online: boolean; default_model: string }>("/ai-agent/status")
+      .then((st) => {
+        setAiOnline(st.ollama_online);
+        if (st.default_model) setAiModel(st.default_model);
+      })
+      .catch(() => setAiOnline(false));
 
     loadDevices();
     return () => {
@@ -149,6 +165,35 @@ export default function MasterControlPage() {
       );
     } catch (err: unknown) {
       addToast(err instanceof Error ? err.message : "Dispatch failed", "error");
+    }
+  };
+
+  const handleRunAiAgent = async () => {
+    if (!masterId || !packageInput) {
+      addToast("Select a target device and enter a package name", "warning");
+      return;
+    }
+    setAiRunning(true);
+    setAiSteps([]);
+    try {
+      const res = await apiFetch<{ status: string; steps_executed: number; crash_count: number }>(
+        "/ai-agent/run",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            device_id: masterId,
+            package_name: packageInput,
+            goal: aiGoal,
+            model: aiModel,
+            max_steps: 12,
+          }),
+        }
+      );
+      addToast(`AI Agent finished: ${res.status} (${res.steps_executed} steps, ${res.crash_count} crashes)`, res.crash_count > 0 ? "error" : "success");
+    } catch (err: unknown) {
+      addToast(err instanceof Error ? err.message : "AI Agent failed", "error");
+    } finally {
+      setAiRunning(false);
     }
   };
 
@@ -500,6 +545,58 @@ export default function MasterControlPage() {
               </div>
             </div>
           )}
+
+          {/* AI Mobile QA Agent Panel */}
+          <div className="p-5 rounded-xl border border-[var(--border)] bg-[var(--surface)] space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-sm">
+                <Bot className="h-4 w-4 text-[#635BFF]" />
+                <span>AI Mobile QA Agent (Small Local LLM)</span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                  aiOnline ? "bg-[#16A36A]/10 text-[#16A36A]" : "bg-[#F59E0B]/10 text-[#F59E0B]"
+                }`}
+              >
+                {aiOnline ? "Ollama Online" : "Ollama Offline"}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={aiGoal}
+                onChange={(e) => setAiGoal(e.target.value)}
+                placeholder="Testing goal (e.g. Test calculator operations & verify results)"
+                className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs"
+              />
+              <input
+                value={aiModel}
+                onChange={(e) => setAiModel(e.target.value)}
+                className="w-32 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs font-mono"
+              />
+              <button
+                onClick={handleRunAiAgent}
+                disabled={aiRunning}
+                className="px-4 py-1.5 rounded-lg bg-[#635BFF] text-white text-xs font-semibold disabled:opacity-60"
+              >
+                {aiRunning ? "AI Testing..." : "Run AI Agent"}
+              </button>
+            </div>
+            {!aiOnline && (
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Start local small model: <code>brew install ollama &amp;&amp; ollama serve &amp;&amp; ollama pull qwen2.5:3b</code>
+              </p>
+            )}
+            {aiSteps.length > 0 && (
+              <div className="max-h-40 overflow-y-auto space-y-1.5 pt-2 border-t border-[var(--border)] text-xs">
+                {aiSteps.map((s) => (
+                  <div key={s.step} className="p-2 rounded bg-[var(--bg)] border border-[var(--border)]">
+                    <span className="font-semibold text-[#635BFF]">Step {s.step} ({s.action}): </span>
+                    <span className="text-[var(--text-muted)]">{s.thought}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Live Multi-Device Screen Grid */}
           <div className="p-5 rounded-xl border border-[var(--border)] bg-[var(--surface)]">

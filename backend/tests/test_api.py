@@ -166,3 +166,36 @@ def test_pairing_multi_device_sync_control_and_revocation(client):
     ice = client.get("/api/webrtc/ice-servers", headers=h)
     assert ice.status_code == 200
     assert len(ice.json()["iceServers"]) >= 1
+
+
+def test_ai_agent_ui_inspector_and_guardrail(client):
+    from app.realtime.ui_inspector import parse_ui_xml
+
+    sample_xml = """<hierarchy rotation="0">
+      <node index="0" text="Login" resource-id="com.app:id/btn_login" class="android.widget.Button" clickable="true" bounds="[100,200][300,300]" />
+    </hierarchy>"""
+    elements, xml_hash = parse_ui_xml(sample_xml, 400, 1000)
+    assert len(elements) == 1
+    assert elements[0]["text"] == "Login"
+    assert elements[0]["x_norm"] == 0.5
+    assert elements[0]["y_norm"] == 0.25
+    assert len(xml_hash) > 0
+
+    _, token, _ = _register_and_login(client, "op_ai@omnicontrol.io", "operator")
+    h = {"Authorization": f"Bearer {token}"}
+
+    st = client.get("/api/ai-agent/status", headers=h)
+    assert st.status_code == 200
+    assert "ollama_online" in st.json()
+
+    blocked = client.post(
+        "/api/ai-agent/run",
+        headers=h,
+        json={
+            "device_id": 1,
+            "package_name": "com.android.vending",
+            "goal": "Check Play Store",
+        },
+    )
+    assert blocked.status_code == 400
+    assert "guardrail" in blocked.json()["detail"].lower()

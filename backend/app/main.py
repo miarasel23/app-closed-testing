@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import socketio
 
-from app.api import auth, control, devices, ws
+from app.api import ai_agent, auth, control, devices, ws
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
 from app.core.seed import seed_defaults
@@ -52,6 +52,7 @@ def health_check():
 fastapi_app.include_router(auth.router, prefix=settings.API_V1_PREFIX)
 fastapi_app.include_router(devices.router, prefix=settings.API_V1_PREFIX)
 fastapi_app.include_router(control.router, prefix=settings.API_V1_PREFIX)
+fastapi_app.include_router(ai_agent.router, prefix=settings.API_V1_PREFIX)
 fastapi_app.include_router(ws.router)
 
 app = socketio.ASGIApp(sio, other_asgi_app=fastapi_app)
