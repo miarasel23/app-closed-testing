@@ -2,13 +2,16 @@
 
 from app.models.core import (
     ActivityLog,
+    AppSubmission,
     DeviceCommand,
     DeviceGroup,
     FileTransfer,
     ManagedDevice,
     PairingToken,
+    PlatformSetting,
     RemoteSession,
     Role,
+    TestReport,
     User,
     UserRole,
 )
@@ -24,4 +27,7 @@ __all__ = [
     "DeviceCommand",
     "FileTransfer",
     "ActivityLog",
+    "TestReport",
+    "PlatformSetting",
+    "AppSubmission",
 ]

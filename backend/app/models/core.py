@@ -6,6 +6,7 @@ from typing import List, Optional
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -192,3 +193,48 @@ class ActivityLog(Base):
     ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     metadata_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class TestReport(Base):
+    __tablename__ = "test_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    operator_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("managed_devices.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_name: Mapped[str] = mapped_column(String(140), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), default="Unknown", nullable=False)
+    package_name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    test_type: Mapped[str] = mapped_column(String(30), default="auto_check", nullable=False)  # auto_check or ai_agent
+    installed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    launch_ok: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ui_ok: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    stability_ok: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    crash_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    anr_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, index=True)  # passed, failed, not_installed
+    detail: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class PlatformSetting(Base, TimestampMixin):
+    __tablename__ = "platform_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    setting_key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    setting_value: Mapped[str] = mapped_column(String(255), nullable=False)
+
+
+class AppSubmission(Base, TimestampMixin):
+    __tablename__ = "app_submissions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    phone_number: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    package_names_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    package_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price: Mapped[float] = mapped_column(Float, nullable=False)
+    total_price: Mapped[float] = mapped_column(Float, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False, index=True)

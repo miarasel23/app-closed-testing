@@ -15,12 +15,11 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
-from app.models.core import Role, User, UserRole
+from app.models.core import User, UserRole
 from app.schemas.auth import (
     AuthResponse,
     LoginRequest,
     RefreshRequest,
-    RegisterRequest,
     TokenResponse,
     UserResponse,
 )
@@ -37,52 +36,6 @@ def _to_user_response(user: User) -> UserResponse:
         roles=user.role_names,
         created_at=user.created_at,
     )
-
-
-@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)):
-    if db.query(User).filter(User.email == payload.email.lower()).first():
-        raise HTTPException(status_code=400, detail="Email is already registered.")
-
-    role = db.query(Role).filter(Role.name == payload.role).first()
-    if not role:
-        role = Role(name=payload.role, description=f"{payload.role} role")
-        db.add(role)
-        db.flush()
-
-    user = User(
-        email=payload.email.lower(),
-        password_hash=hash_password(payload.password),
-        full_name=payload.full_name.strip(),
-        is_active=True,
-    )
-    db.add(user)
-    db.flush()
-    db.add(UserRole(user_id=user.id, role_id=role.id))
-    db.commit()
-
-    user = (
-        db.query(User)
-        .options(joinedload(User.user_roles).joinedload(UserRole.role))
-        .filter(User.id == user.id)
-        .first()
-    )
-    assert user is not None
-
-    log_activity(
-        db,
-        user_id=user.id,
-        event_type="auth.register",
-        message=f"User {user.email} registered as {payload.role}",
-        ip_address=request.client.host if request.client else None,
-    )
-
-    tokens = TokenResponse(
-        access_token=create_access_token(str(user.id), user.role_names),
-        refresh_token=create_refresh_token(str(user.id)),
-        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-    )
-    return AuthResponse(user=_to_user_response(user), tokens=tokens)
 
 
 @router.post("/login", response_model=AuthResponse)

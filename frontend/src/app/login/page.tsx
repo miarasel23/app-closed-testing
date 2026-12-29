@@ -76,9 +76,9 @@ export default function LoginPage() {
           </button>
         </form>
         <p className="mt-5 text-sm text-center text-[var(--text-muted)]">
-          Need an account?{" "}
-          <Link href="/register" className="text-[#635BFF] font-medium hover:underline">
-            Register
+          Want to submit an app for testing?{" "}
+          <Link href="/submit" className="text-[#635BFF] font-medium hover:underline">
+            Submit Package
           </Link>
         </p>
       </div>

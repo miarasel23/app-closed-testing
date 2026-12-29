@@ -88,3 +88,25 @@ class DashboardSummaryResponse(BaseModel):
     active_remote_sessions: int
     total_groups: int
     recent_commands_count: int
+
+
+class PricingUpdateRequest(BaseModel):
+    price_per_package: float = Field(gt=0)
+
+
+class AppSubmissionCreate(BaseModel):
+    phone_number: str = Field(min_length=5, max_length=40)
+    package_names: List[str] = Field(min_length=1)
+
+
+class AppSubmissionResponse(BaseModel):
+    id: int
+    phone_number: str
+    package_names_json: List[str]
+    package_count: int
+    unit_price: float
+    total_price: float
+    status: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_user, log_activity, require_roles
 from app.core.socketio_server import sio
-from app.models.core import ManagedDevice, User
+from app.models.core import ManagedDevice, TestReport, User
 from app.realtime.hub import hash_device_token
 from app.realtime.ui_inspector import capture_ui_tree, get_foreground_package
 
@@ -228,6 +228,26 @@ async def run_ai_mobile_agent(
     anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
     if crashes > 0 or anrs > 0:
         final_status = "failed_stability"
+
+    db.add(
+        TestReport(
+            operator_id=current_user.id,
+            device_id=dev.id,
+            device_name=dev.device_name,
+            model=dev.model,
+            package_name=pkg,
+            test_type="ai_agent",
+            installed=True,
+            launch_ok=True,
+            ui_ok=final_status in {"passed", "completed"},
+            stability_ok=crashes == 0 and anrs == 0,
+            crash_count=crashes,
+            anr_count=anrs,
+            status="passed" if final_status in {"passed", "completed"} and crashes == 0 and anrs == 0 else "failed",
+            detail=f"AI Agent ({payload.model}) executed {len(steps_log)} step(s): {final_status}",
+        )
+    )
+    db.commit()
 
     log_activity(
         db,

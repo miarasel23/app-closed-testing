@@ -6,6 +6,8 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   Cast,
+  DollarSign,
+  FileBarChart2,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -23,6 +25,8 @@ const NAV_ITEMS = [
   { label: "Master & Sync Control", href: "/control", icon: Cast },
   { label: "Devices & Groups", href: "/devices", icon: Smartphone },
   { label: "Pair New Device", href: "/pairing", icon: QrCode },
+  { label: "Submissions & Pricing", href: "/submissions", icon: DollarSign },
+  { label: "Test Reports", href: "/report", icon: FileBarChart2 },
   { label: "Activity & Security Logs", href: "/logs", icon: Activity },
 ];
 

@@ -14,21 +14,27 @@ from app.core.deps import get_current_user, log_activity, require_roles
 from app.core.socketio_server import sio
 from app.models.core import (
     ActivityLog,
+    AppSubmission,
     DeviceCommand,
     DeviceGroup,
     FileTransfer,
     ManagedDevice,
+    PlatformSetting,
     RemoteSession,
+    TestReport,
     User,
 )
 from app.realtime.hub import hash_device_token, hub
 from app.schemas.control import (
     ActivityLogResponse,
+    AppSubmissionCreate,
+    AppSubmissionResponse,
     AutoCheckSummary,
     ControlDispatchRequest,
     ControlDispatchResponse,
     DashboardSummaryResponse,
     DeviceCheckReport,
+    PricingUpdateRequest,
     SessionCreateRequest,
     SessionResponse,
 )
@@ -193,6 +199,12 @@ async def dispatch_control_action(
         adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
 
         def _process_adb_device(d: ManagedDevice):
+            try:
+                return _process_adb_device_inner(d)
+            except Exception:
+                return (False, d.id, None, None)
+
+        def _process_adb_device_inner(d: ManagedDevice):
             w = d.screen_width or 720
             h = d.screen_height or 1600
             cmd_args = None
@@ -303,7 +315,7 @@ async def dispatch_control_action(
                     ))
 
             if cmd_args:
-                res = subprocess.run(cmd_args, capture_output=True, text=True, timeout=10)
+                res = subprocess.run(cmd_args, capture_output=True, text=True, timeout=5)
                 return (res.returncode == 0, d.id, None, None)
             return (True, d.id, None, None)
 
@@ -331,6 +343,25 @@ async def dispatch_control_action(
             failed_count=failed_cnt,
             device_reports=device_reports,
         )
+        for rep in device_reports:
+            db.add(
+                TestReport(
+                    operator_id=current_user.id,
+                    device_id=rep.device_id,
+                    device_name=rep.device_name,
+                    model=rep.model,
+                    package_name=checked_pkg,
+                    test_type="auto_check",
+                    installed=rep.installed,
+                    launch_ok=rep.launch_ok,
+                    ui_ok=rep.ui_ok,
+                    stability_ok=rep.stability_ok,
+                    crash_count=rep.crash_count,
+                    anr_count=rep.anr_count,
+                    status=rep.status,
+                    detail=rep.detail,
+                )
+            )
 
     for did in offline_ids:
         db.query(DeviceCommand).filter(DeviceCommand.id == command_ids[did]).update({"status": "failed"})
@@ -475,6 +506,26 @@ async def install_apk_and_check(
         failed_count=sum(1 for r in reports if r.status == "failed"),
         device_reports=reports,
     )
+    for rep in reports:
+        db.add(
+            TestReport(
+                operator_id=current_user.id,
+                device_id=rep.device_id,
+                device_name=rep.device_name,
+                model=rep.model,
+                package_name=pkg,
+                test_type="auto_check",
+                installed=rep.installed,
+                launch_ok=rep.launch_ok,
+                ui_ok=rep.ui_ok,
+                stability_ok=rep.stability_ok,
+                crash_count=rep.crash_count,
+                anr_count=rep.anr_count,
+                status=rep.status,
+                detail=rep.detail,
+            )
+        )
+    db.commit()
     await sio.emit("autocheck_progress", {"percent": 100, "stage": "Completed!", "package_name": pkg})
     return ControlDispatchResponse(
         dispatched_count=len(sent_ids),
@@ -553,3 +604,118 @@ def list_activity_logs(
     if device_id is not None:
         q = q.filter(ActivityLog.device_id == device_id)
     return q.order_by(ActivityLog.created_at.desc()).limit(limit).all()
+
+
+@router.get("/reports")
+def list_test_reports(
+    package_name: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Public endpoint: search test reports by package name without login."""
+    q = db.query(TestReport)
+    if package_name and package_name.strip():
+        pkg_clean = package_name.strip()
+        q = q.filter(TestReport.package_name.ilike(f"%{pkg_clean}%"))
+
+    rows = q.order_by(TestReport.created_at.desc()).limit(200).all()
+    distinct_devices = {r.device_id for r in rows}
+    return {
+        "package_name": package_name.strip() if package_name and package_name.strip() else None,
+        "total_reports": len(rows),
+        "devices_tested_count": len(distinct_devices),
+        "passed_count": sum(1 for r in rows if r.status == "passed"),
+        "failed_count": sum(1 for r in rows if r.status == "failed"),
+        "not_installed_count": sum(1 for r in rows if r.status == "not_installed"),
+        "reports": [
+            {
+                "id": r.id,
+                "device_id": r.device_id,
+                "device_name": r.device_name,
+                "model": r.model,
+                "package_name": r.package_name,
+                "test_type": r.test_type,
+                "installed": r.installed,
+                "launch_ok": r.launch_ok,
+                "ui_ok": r.ui_ok,
+                "stability_ok": r.stability_ok,
+                "crash_count": r.crash_count,
+                "anr_count": r.anr_count,
+                "status": r.status,
+                "detail": r.detail,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ],
+    }
+
+
+def _get_price_per_package(db: Session) -> float:
+    row = db.query(PlatformSetting).filter(PlatformSetting.setting_key == "price_per_package").first()
+    if row:
+        try:
+            return float(row.setting_value)
+        except ValueError:
+            pass
+    return 5.0
+
+
+@router.get("/pricing")
+def get_dynamic_pricing(db: Session = Depends(get_db)):
+    """Public endpoint returning current admin-configured price per package."""
+    return {"price_per_package": _get_price_per_package(db)}
+
+
+@router.put("/admin/pricing")
+def update_dynamic_pricing(
+    payload: PricingUpdateRequest,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Admin-only endpoint to set dynamic price per package."""
+    row = db.query(PlatformSetting).filter(PlatformSetting.setting_key == "price_per_package").first()
+    if not row:
+        row = PlatformSetting(setting_key="price_per_package", setting_value=str(payload.price_per_package))
+        db.add(row)
+    else:
+        row.setting_value = str(payload.price_per_package)
+    db.commit()
+    log_activity(
+        db,
+        user_id=current_user.id,
+        event_type="pricing.updated",
+        message=f"Admin set price_per_package to {payload.price_per_package}",
+    )
+    return {"price_per_package": float(row.setting_value)}
+
+
+@router.post("/submissions", response_model=AppSubmissionResponse, status_code=201)
+def create_app_submission(payload: AppSubmissionCreate, db: Session = Depends(get_db)):
+    """Public submission form: accepts phone number + 1 or more package names and computes dynamic price."""
+    cleaned = [p.strip() for p in payload.package_names if p and p.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="At least one valid package name is required.")
+
+    unit_price = _get_price_per_package(db)
+    pkg_count = len(cleaned)
+    total_price = round(unit_price * pkg_count, 2)
+
+    sub = AppSubmission(
+        phone_number=payload.phone_number.strip(),
+        package_names_json=cleaned,
+        package_count=pkg_count,
+        unit_price=unit_price,
+        total_price=total_price,
+        status="pending",
+    )
+    db.add(sub)
+    db.commit()
+    db.refresh(sub)
+    return sub
+
+
+@router.get("/submissions", response_model=List[AppSubmissionResponse])
+def list_app_submissions(
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    return db.query(AppSubmission).order_by(AppSubmission.created_at.desc()).limit(200).all()

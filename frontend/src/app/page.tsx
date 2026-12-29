@@ -13,14 +13,17 @@ export default function LandingPage() {
             <span>OmniControl</span>
           </div>
           <div className="flex items-center gap-3">
-            <Link href="/login" className="px-4 py-2 text-sm font-medium hover:text-[#635BFF]">
-              Sign In
+            <Link href="/report" className="px-4 py-2 text-sm font-medium hover:text-[#635BFF]">
+              Public Reports
+            </Link>
+            <Link href="/submit" className="px-4 py-2 text-sm font-medium hover:text-[#635BFF]">
+              Submit App
             </Link>
             <Link
-              href="/register"
+              href="/login"
               className="px-4 py-2 rounded-lg bg-[#635BFF] hover:bg-[#5249F5] text-white text-sm font-medium"
             >
-              Get Started
+              Sign In
             </Link>
           </div>
         </div>
@@ -40,16 +43,16 @@ export default function LandingPage() {
         </p>
         <div className="mt-8 flex flex-wrap justify-center gap-4">
           <Link
-            href="/login"
+            href="/submit"
             className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-[#635BFF] hover:bg-[#5249F5] text-white font-semibold"
           >
-            Open Control Console <ArrowRight className="h-4 w-4" />
+            Submit App Packages <ArrowRight className="h-4 w-4" />
           </Link>
           <Link
-            href="/register"
+            href="/report"
             className="inline-flex items-center gap-2 px-6 py-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] font-semibold"
           >
-            Create Operator Account
+            View Testing Reports
           </Link>
         </div>
       </section>
