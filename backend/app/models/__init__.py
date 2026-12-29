@@ -11,6 +11,7 @@ from app.models.core import (
     PlatformSetting,
     RemoteSession,
     Role,
+    SavedPackage,
     TestReport,
     User,
     UserRole,
@@ -30,4 +31,5 @@ __all__ = [
     "TestReport",
     "PlatformSetting",
     "AppSubmission",
+    "SavedPackage",
 ]

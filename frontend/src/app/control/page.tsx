@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BookmarkPlus,
   Bot,
   Camera,
   Clipboard,
@@ -17,9 +18,13 @@ import {
   Layers,
   Maximize2,
   Minimize2,
+  Package,
+  Play,
   Send,
   Smartphone,
   Square,
+  StopCircle,
+  Trash2,
   Video,
 } from "lucide-react";
 
@@ -57,6 +62,22 @@ interface AutoCheckReport {
 
 type ControlMode = "all" | "selected" | "single";
 
+interface SavedPackageItem {
+  id: number;
+  package_name: string;
+  created_at: string;
+  expires_at: string;
+  days_remaining: number;
+}
+
+interface BatchSummaryItem {
+  package_name: string;
+  runs_target: number;
+  passed_checks: number;
+  failed_checks: number;
+  uninstalled: boolean;
+}
+
 export default function MasterControlPage() {
   const { addToast } = useToast();
   const [devices, setDevices] = useState<DeviceItem[]>([]);
@@ -78,6 +99,12 @@ export default function MasterControlPage() {
   const [aiOnline, setAiOnline] = useState<boolean | null>(null);
   const [aiRunning, setAiRunning] = useState(false);
   const [aiSteps, setAiSteps] = useState<{ step: number; action: string; thought: string }[]>([]);
+  const [savedPackages, setSavedPackages] = useState<SavedPackageItem[]>([]);
+  const [selectedSavedPackages, setSelectedSavedPackages] = useState<string[]>([]);
+  const [batchRunsPerPkg, setBatchRunsPerPkg] = useState(15);
+  const [uninstallAfterTest, setUninstallAfterTest] = useState(true);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<BatchSummaryItem[] | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -94,7 +121,17 @@ export default function MasterControlPage() {
       .catch(() => {});
   };
 
+  const loadSavedPackages = () => {
+    apiFetch<SavedPackageItem[]>("/saved-packages")
+      .then((list) => setSavedPackages(list))
+      .catch(() => {});
+  };
+
   useEffect(() => {
+    const saved = typeof window !== "undefined" ? localStorage.getItem("omnicontrol_saved_pkg_input") : null;
+    if (saved) setPackageInput(saved);
+    loadSavedPackages();
+
     const socket = io(process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost:8001", {
       transports: ["websocket", "polling"],
     });
@@ -194,6 +231,102 @@ export default function MasterControlPage() {
       addToast(err instanceof Error ? err.message : "AI Agent failed", "error");
     } finally {
       setAiRunning(false);
+    }
+  };
+
+  const updatePackageInput = (val: string) => {
+    setPackageInput(val);
+    if (typeof window !== "undefined") {
+      if (val) {
+        localStorage.setItem("omnicontrol_saved_pkg_input", val);
+      } else {
+        localStorage.removeItem("omnicontrol_saved_pkg_input");
+      }
+    }
+  };
+
+  const handleSavePackage = async () => {
+    if (!packageInput.trim()) {
+      addToast("Enter a package name or Play Store URL first", "warning");
+      return;
+    }
+    try {
+      const saved = await apiFetch<SavedPackageItem>("/saved-packages", {
+        method: "POST",
+        body: JSON.stringify({ package_name: packageInput.trim() }),
+      });
+      addToast(`Saved ${saved.package_name} (expires in ${saved.days_remaining}d)`, "success");
+      loadSavedPackages();
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : "Failed to save package", "error");
+    }
+  };
+
+  const handleDeleteSavedPackage = async (id: number, pkgName: string) => {
+    try {
+      await apiFetch(`/saved-packages/${id}`, { method: "DELETE" });
+      setSelectedSavedPackages((prev) => prev.filter((p) => p !== pkgName));
+      loadSavedPackages();
+      addToast(`Deleted ${pkgName}`, "success");
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : "Delete failed", "error");
+    }
+  };
+
+  const toggleSavedPackage = (pkgName: string) => {
+    setSelectedSavedPackages((prev) =>
+      prev.includes(pkgName) ? prev.filter((p) => p !== pkgName) : [...prev, pkgName]
+    );
+  };
+
+  const handleRunBatch = async () => {
+    if (selectedSavedPackages.length === 0) {
+      addToast("Select at least one saved package", "warning");
+      return;
+    }
+    if (batchRunsPerPkg < 15) {
+      addToast("Minimum 15 runs per package required", "warning");
+      return;
+    }
+    setBatchRunning(true);
+    setBatchSummary(null);
+    setProgress({ percent: 2, stage: `Starting batch (${selectedSavedPackages.length} packages x ${batchRunsPerPkg} runs)...` });
+    try {
+      const res = await apiFetch<{
+        cancelled: boolean;
+        packages_tested: number;
+        runs_per_package: number;
+        summaries: BatchSummaryItem[];
+      }>("/control/batch-check", {
+        method: "POST",
+        body: JSON.stringify({
+          package_names: selectedSavedPackages,
+          runs_per_package: batchRunsPerPkg,
+          uninstall_after_test: uninstallAfterTest,
+          control_mode: mode,
+          target_device_ids: targetIdsForDispatch,
+        }),
+      });
+      setBatchSummary(res.summaries);
+      addToast(
+        res.cancelled
+          ? "Batch testing stopped"
+          : `Batch complete: ${res.packages_tested} package(s) x ${res.runs_per_package} runs`,
+        res.cancelled ? "warning" : "success"
+      );
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : "Batch test failed", "error");
+    } finally {
+      setBatchRunning(false);
+    }
+  };
+
+  const handleCancelBatch = async () => {
+    try {
+      await apiFetch("/control/batch-cancel", { method: "POST" });
+      addToast("Stopping batch after current step...", "warning");
+    } catch {
+      // ignore
     }
   };
 
@@ -431,10 +564,26 @@ export default function MasterControlPage() {
               <div className="flex flex-wrap gap-2">
                 <input
                   value={packageInput}
-                  onChange={(e) => setPackageInput(e.target.value)}
-                  placeholder="Package or Play Store URL"
+                  onChange={(e) => updatePackageInput(e.target.value)}
+                  placeholder="Package or Play Store URL (persists until cleared)"
                   className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs font-mono"
                 />
+                {packageInput && (
+                  <button
+                    onClick={() => updatePackageInput("")}
+                    title="Clear saved input"
+                    className="px-2 py-1.5 rounded-lg border border-[var(--border)] text-xs text-[var(--text-muted)] hover:text-[#E5484D]"
+                  >
+                    ✕
+                  </button>
+                )}
+                <button
+                  onClick={handleSavePackage}
+                  title="Save package for 60 days"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#635BFF]/40 text-[#635BFF] text-xs font-semibold hover:bg-[#635BFF]/10"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5" /> Save
+                </button>
                 <label className="px-2.5 py-1.5 rounded-lg border border-[var(--border)] text-xs font-medium cursor-pointer hover:bg-[var(--surface-muted)]">
                   {apkFile ? apkFile.name.slice(0, 14) : "+ APK"}
                   <input
@@ -474,6 +623,130 @@ export default function MasterControlPage() {
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* Saved Packages & Multi-Package Batch Runner (15x each) */}
+          <div className="p-5 rounded-xl border border-[var(--border)] bg-[var(--surface)] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Package className="h-4 w-4 text-[#635BFF]" />
+                <h2 className="font-semibold text-sm">Saved Packages &amp; Batch Runner (Min 15x / Package)</h2>
+              </div>
+              <span className="text-[11px] text-[var(--text-muted)]">Auto-deletes after 60 days</span>
+            </div>
+
+            {savedPackages.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                No saved packages yet. Enter a package name above and click <strong>Save</strong> to store it for 60 days.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                {savedPackages.map((pkg) => {
+                  const checked = selectedSavedPackages.includes(pkg.package_name);
+                  return (
+                    <div
+                      key={pkg.id}
+                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs ${
+                        checked ? "border-[#635BFF] bg-[#635BFF]/5" : "border-[var(--border)] bg-[var(--bg)]"
+                      }`}
+                    >
+                      <label className="flex items-center gap-2.5 flex-1 cursor-pointer min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleSavedPackage(pkg.package_name)}
+                          className="rounded border-[var(--border)]"
+                        />
+                        <span
+                          className="font-mono truncate"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            updatePackageInput(pkg.package_name);
+                          }}
+                          title="Click to load into input"
+                        >
+                          {pkg.package_name}
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--surface-muted)] text-[10px] font-medium">
+                          Expires in {pkg.days_remaining}d
+                        </span>
+                        <button
+                          onClick={() => handleDeleteSavedPackage(pkg.id, pkg.package_name)}
+                          className="p-1 rounded hover:bg-[#E5484D]/10 text-[var(--text-muted)] hover:text-[#E5484D]"
+                          title="Delete saved package"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border)]">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[var(--text-muted)]">Runs / Package:</span>
+                  <input
+                    type="number"
+                    min={15}
+                    max={100}
+                    value={batchRunsPerPkg}
+                    onChange={(e) => setBatchRunsPerPkg(Math.max(15, Number(e.target.value) || 15))}
+                    className="w-16 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] font-mono text-xs"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={uninstallAfterTest}
+                    onChange={(e) => setUninstallAfterTest(e.target.checked)}
+                  />
+                  <span>Uninstall app after test</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-2">
+                {batchRunning && (
+                  <button
+                    onClick={handleCancelBatch}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#E5484D] text-white text-xs font-semibold"
+                  >
+                    <StopCircle className="h-3.5 w-3.5" /> Stop Batch
+                  </button>
+                )}
+                <button
+                  onClick={handleRunBatch}
+                  disabled={batchRunning || selectedSavedPackages.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#635BFF] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {batchRunning
+                    ? "Running Batch..."
+                    : `Run Batch (${selectedSavedPackages.length} x ${batchRunsPerPkg})`}
+                </button>
+              </div>
+            </div>
+
+            {batchSummary && (
+              <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1.5 text-xs">
+                <div className="font-semibold">Batch Summary</div>
+                {batchSummary.map((s) => (
+                  <div key={s.package_name} className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono">{s.package_name}</span>
+                    <div className="flex gap-3">
+                      <span className="text-[#16A36A]">Passed: {s.passed_checks}</span>
+                      <span className="text-[#E5484D]">Failed: {s.failed_checks}</span>
+                      <span className="text-[var(--text-muted)]">
+                        {s.uninstalled ? "Uninstalled" : "Kept installed"}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Live Auto-Check Progress Bar */}

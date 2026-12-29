@@ -238,3 +238,16 @@ class AppSubmission(Base, TimestampMixin):
     unit_price: Mapped[float] = mapped_column(Float, nullable=False)
     total_price: Mapped[float] = mapped_column(Float, nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False, index=True)
+
+
+class SavedPackage(Base):
+    __tablename__ = "saved_packages"
+    __table_args__ = (UniqueConstraint("owner_id", "package_name", name="uq_owner_saved_package"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    package_name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)

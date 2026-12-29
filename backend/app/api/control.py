@@ -1,6 +1,6 @@
 """Dashboard summary, Remote Sessions, Synchronized Multi-Device Control, File Transfer, and Logs."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 import uuid
@@ -21,6 +21,7 @@ from app.models.core import (
     ManagedDevice,
     PlatformSetting,
     RemoteSession,
+    SavedPackage,
     TestReport,
     User,
 )
@@ -30,11 +31,14 @@ from app.schemas.control import (
     AppSubmissionCreate,
     AppSubmissionResponse,
     AutoCheckSummary,
+    BatchCheckRequest,
     ControlDispatchRequest,
     ControlDispatchResponse,
     DashboardSummaryResponse,
     DeviceCheckReport,
     PricingUpdateRequest,
+    SavedPackageCreate,
+    SavedPackageResponse,
     SessionCreateRequest,
     SessionResponse,
 )
@@ -719,3 +723,268 @@ def list_app_submissions(
     db: Session = Depends(get_db),
 ):
     return db.query(AppSubmission).order_by(AppSubmission.created_at.desc()).limit(200).all()
+
+
+_batch_cancel_requested = False
+
+
+def _extract_pkg_name(raw: str) -> str:
+    import re
+    raw = raw.strip()
+    m_id = re.search(r"[?&]id=([a-zA-Z0-9_.]+)", raw)
+    if m_id:
+        return m_id.group(1)
+    m_test = re.search(r"/apps/testing/([a-zA-Z0-9_.]+)", raw)
+    if m_test:
+        return m_test.group(1)
+    return raw
+
+
+def _purge_expired_packages(db: Session) -> None:
+    """Automatically delete saved packages whose 60-day expiration has passed."""
+    now = datetime.now(timezone.utc)
+    db.query(SavedPackage).filter(SavedPackage.expires_at <= now).delete(synchronize_session=False)
+    db.commit()
+
+
+def _to_saved_package_response(sp: SavedPackage) -> SavedPackageResponse:
+    now = datetime.now(timezone.utc)
+    exp = sp.expires_at if sp.expires_at.tzinfo else sp.expires_at.replace(tzinfo=timezone.utc)
+    days = max(0, (exp - now).days)
+    return SavedPackageResponse(
+        id=sp.id,
+        package_name=sp.package_name,
+        created_at=sp.created_at,
+        expires_at=sp.expires_at,
+        days_remaining=days,
+    )
+
+
+@router.get("/saved-packages", response_model=List[SavedPackageResponse])
+def list_saved_packages(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _purge_expired_packages(db)
+    rows = (
+        db.query(SavedPackage)
+        .filter(SavedPackage.owner_id == current_user.id)
+        .order_by(SavedPackage.created_at.desc())
+        .all()
+    )
+    return [_to_saved_package_response(r) for r in rows]
+
+
+@router.post("/saved-packages", response_model=SavedPackageResponse, status_code=201)
+def save_package(
+    payload: SavedPackageCreate,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    _purge_expired_packages(db)
+    pkg = _extract_pkg_name(payload.package_name)
+    if not pkg:
+        raise HTTPException(status_code=400, detail="Invalid package name.")
+
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(days=60)
+    existing = (
+        db.query(SavedPackage)
+        .filter(SavedPackage.owner_id == current_user.id, SavedPackage.package_name == pkg)
+        .first()
+    )
+    if existing:
+        existing.expires_at = expires
+        db.commit()
+        db.refresh(existing)
+        return _to_saved_package_response(existing)
+
+    sp = SavedPackage(owner_id=current_user.id, package_name=pkg, created_at=now, expires_at=expires)
+    db.add(sp)
+    db.commit()
+    db.refresh(sp)
+    return _to_saved_package_response(sp)
+
+
+@router.delete("/saved-packages/{package_id}")
+def delete_saved_package(
+    package_id: int,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    sp = (
+        db.query(SavedPackage)
+        .filter(SavedPackage.id == package_id, SavedPackage.owner_id == current_user.id)
+        .first()
+    )
+    if not sp:
+        raise HTTPException(status_code=404, detail="Saved package not found.")
+    db.delete(sp)
+    db.commit()
+    return {"message": "Saved package deleted."}
+
+
+@router.post("/control/batch-cancel")
+def cancel_batch_check(current_user: User = Depends(require_roles("operator", "admin"))):
+    global _batch_cancel_requested
+    _batch_cancel_requested = True
+    return {"message": "Batch cancellation requested."}
+
+
+@router.post("/control/batch-check")
+async def run_batch_check(
+    payload: BatchCheckRequest,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    """
+    Sequentially test multiple packages. Each package runs at least 15 times across
+    target devices before moving to the next package, then optionally uninstalls.
+    """
+    global _batch_cancel_requested
+    _batch_cancel_requested = False
+    _purge_expired_packages(db)
+
+    import asyncio
+    import re
+    import shutil
+    import subprocess
+    import time
+
+    packages = [_extract_pkg_name(p) for p in payload.package_names if p and p.strip()]
+    if not packages:
+        raise HTTPException(status_code=400, detail="No valid package names provided.")
+
+    q = db.query(ManagedDevice).filter(
+        ManagedDevice.deleted_at.is_(None),
+        ManagedDevice.is_authorized.is_(True),
+        ManagedDevice.connection_status == "online",
+    )
+    if "admin" not in current_user.role_names:
+        q = q.filter(ManagedDevice.owner_id == current_user.id)
+    if payload.control_mode in {"selected", "single"} and payload.target_device_ids:
+        q = q.filter(ManagedDevice.id.in_(payload.target_device_ids))
+    devices = q.all()
+    if not devices:
+        raise HTTPException(status_code=404, detail="No online target devices found.")
+
+    adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
+    adb_hash = hash_device_token("adb-local")
+    adb_devs = [d for d in devices if d.device_token_hash == adb_hash]
+
+    total_packages = len(packages)
+    total_runs = total_packages * payload.runs_per_package
+    completed_runs = 0
+    package_summaries = []
+
+    for pkg_idx, pkg in enumerate(packages, start=1):
+        if _batch_cancel_requested:
+            break
+        pkg_passed = 0
+        pkg_failed = 0
+
+        for run_num in range(1, payload.runs_per_package + 1):
+            if _batch_cancel_requested:
+                break
+            completed_runs += 1
+            pct = min(99, int((completed_runs / max(1, total_runs)) * 100))
+            await sio.emit(
+                "autocheck_progress",
+                {
+                    "percent": pct,
+                    "stage": f"Package {pkg_idx}/{total_packages} ({pkg}) — Run {run_num}/{payload.runs_per_package}",
+                    "package_name": pkg,
+                },
+            )
+
+            def _run_one(d: ManagedDevice):
+                try:
+                    inst = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg], capture_output=True, text=True, timeout=5)
+                    if "package:" not in inst.stdout:
+                        return ("not_installed", False, False, False, 0, 0, "Not installed on device")
+                    subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-c"], capture_output=True, timeout=5)
+                    l_res = subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+                        capture_output=True, text=True, timeout=8
+                    )
+                    time.sleep(1.0)
+                    pid_l = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
+                    launch_ok = l_res.returncode == 0 and bool(pid_l.stdout.strip())
+
+                    u_res = subprocess.run(
+                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "--throttle", "100", "--pct-touch", "60", "--pct-motion", "25", "--pct-nav", "15", "20"],
+                        capture_output=True, text=True, timeout=15
+                    )
+                    pid_u = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
+                    ui_ok = u_res.returncode == 0 and bool(pid_u.stdout.strip())
+
+                    lc = subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-d", "-t", "200"], capture_output=True, text=True, timeout=6)
+                    pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
+                    crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
+                    anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
+                    stab_ok = crashes == 0 and anrs == 0
+                    status_val = "passed" if (launch_ok and ui_ok and stab_ok) else "failed"
+                    return (status_val, True, launch_ok, ui_ok, crashes, anrs, f"Run {run_num}/{payload.runs_per_package}")
+                except Exception as exc:
+                    return ("failed", False, False, False, 0, 0, str(exc)[:180])
+
+            for d in adb_devs:
+                st, installed, l_ok, u_ok, cr, anr, det = await asyncio.to_thread(_run_one, d)
+                if st == "passed":
+                    pkg_passed += 1
+                else:
+                    pkg_failed += 1
+                db.add(
+                    TestReport(
+                        operator_id=current_user.id,
+                        device_id=d.id,
+                        device_name=d.device_name,
+                        model=d.model,
+                        package_name=pkg,
+                        test_type="auto_check",
+                        installed=installed,
+                        launch_ok=l_ok,
+                        ui_ok=u_ok,
+                        stability_ok=(cr == 0 and anr == 0),
+                        crash_count=cr,
+                        anr_count=anr,
+                        status=st,
+                        detail=det,
+                    )
+                )
+            db.commit()
+
+        # Uninstall after all 15+ runs for this package complete
+        if payload.uninstall_after_test and not _batch_cancel_requested:
+            await sio.emit(
+                "autocheck_progress",
+                {"percent": pct, "stage": f"Uninstalling {pkg} after {payload.runs_per_package} runs...", "package_name": pkg},
+            )
+            for d in adb_devs:
+                try:
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        [adb_bin, "-s", d.device_uid, "uninstall", pkg],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+
+        package_summaries.append(
+            {
+                "package_name": pkg,
+                "runs_target": payload.runs_per_package,
+                "passed_checks": pkg_passed,
+                "failed_checks": pkg_failed,
+                "uninstalled": payload.uninstall_after_test and not _batch_cancel_requested,
+            }
+        )
+
+    await sio.emit("autocheck_progress", {"percent": 100, "stage": "Batch testing complete!"})
+    return {
+        "cancelled": _batch_cancel_requested,
+        "packages_tested": len(package_summaries),
+        "runs_per_package": payload.runs_per_package,
+        "summaries": package_summaries,
+    }

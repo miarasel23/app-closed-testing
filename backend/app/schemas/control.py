@@ -110,3 +110,25 @@ class AppSubmissionResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class SavedPackageCreate(BaseModel):
+    package_name: str = Field(min_length=3, max_length=500)
+
+
+class SavedPackageResponse(BaseModel):
+    id: int
+    package_name: str
+    created_at: datetime
+    expires_at: datetime
+    days_remaining: int
+
+    model_config = {"from_attributes": True}
+
+
+class BatchCheckRequest(BaseModel):
+    package_names: List[str] = Field(min_length=1)
+    runs_per_package: int = Field(default=15, ge=15, le=100)
+    uninstall_after_test: bool = True
+    control_mode: str = Field(default="all", pattern="^(all|selected|single)$")
+    target_device_ids: List[int] = Field(default_factory=list)

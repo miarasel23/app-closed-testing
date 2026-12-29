@@ -2,10 +2,11 @@
 
 import io
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from app.core.database import SessionLocal
 from app.core.security import hash_password
-from app.models.core import Role, User, UserRole
+from app.models.core import Role, SavedPackage, User, UserRole
 
 
 def _create_user_and_login(client, email: str, role: str = "operator"):
@@ -176,3 +177,57 @@ def test_pairing_multi_device_sync_control_and_revocation(client):
 
     rep = client.get("/api/reports?package_name=com.example.app")
     assert rep.status_code == 200
+
+
+def test_saved_packages_expiry_and_batch_validation(client):
+    _, token, _ = _create_user_and_login(client, f"saved_{uuid.uuid4().hex[:6]}@omnicontrol.io")
+    h = {"Authorization": f"Bearer {token}"}
+
+    # 1. Save via Play Store URL
+    res1 = client.post(
+        "/api/saved-packages",
+        headers=h,
+        json={"package_name": "https://play.google.com/store/apps/details?id=com.example.savedapp"},
+    )
+    assert res1.status_code == 201, res1.text
+    pkg1 = res1.json()
+    assert pkg1["package_name"] == "com.example.savedapp"
+    assert pkg1["days_remaining"] >= 59
+
+    # 2. Save a second package
+    res2 = client.post("/api/saved-packages", headers=h, json={"package_name": "com.example.keepapp"})
+    assert res2.status_code == 201
+    pkg2 = res2.json()
+
+    # 3. Verify GET returns both
+    listed = client.get("/api/saved-packages", headers=h)
+    assert listed.status_code == 200
+    assert len(listed.json()) == 2
+
+    # 4. Expire pkg1 in DB (past 60 days) and verify auto-purge on GET
+    db = SessionLocal()
+    try:
+        row = db.query(SavedPackage).filter(SavedPackage.id == pkg1["id"]).first()
+        row.expires_at = datetime.now(timezone.utc) - timedelta(days=1)
+        db.commit()
+    finally:
+        db.close()
+
+    listed_after = client.get("/api/saved-packages", headers=h)
+    assert listed_after.status_code == 200
+    names_after = [p["package_name"] for p in listed_after.json()]
+    assert "com.example.savedapp" not in names_after
+    assert "com.example.keepapp" in names_after
+
+    # 5. Delete pkg2 explicitly
+    del_res = client.delete(f"/api/saved-packages/{pkg2['id']}", headers=h)
+    assert del_res.status_code == 200
+    assert client.get("/api/saved-packages", headers=h).json() == []
+
+    # 6. Batch validation enforces minimum 15 runs per package
+    bad_batch = client.post(
+        "/api/control/batch-check",
+        headers=h,
+        json={"package_names": ["com.example.keepapp"], "runs_per_package": 10},
+    )
+    assert bad_batch.status_code == 422
