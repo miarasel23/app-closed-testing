@@ -254,8 +254,10 @@ async def dispatch_control_action(
                     capture_output=True, text=True, timeout=6
                 )
                 if "package:" not in installed.stdout:
+                    target_url = raw_pkg if raw_pkg.startswith(("http://", "https://", "market://")) else f"market://details?id={pkg}"
+                    subprocess.run([adb_bin, "-s", d.device_uid, "shell", "input", "keyevent", "224"], capture_output=True, timeout=4)
                     subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"market://details?id={pkg}"],
+                        [adb_bin, "-s", d.device_uid, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", target_url],
                         capture_output=True, text=True, timeout=8
                     )
                     if payload.action_type == "check_app":
@@ -277,7 +279,7 @@ async def dispatch_control_action(
                                 detail="Opened Google Play Store; tap Install on screen or upload .apk for silent auto-install.",
                             ))
                     else:
-                        return (False, d.id, pkg, None)
+                        return (True, d.id, pkg, None)
 
                 if payload.action_type == "launch_app":
                     cmd_args = [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
@@ -323,16 +325,21 @@ async def dispatch_control_action(
                 return (res.returncode == 0, d.id, None, None)
             return (True, d.id, None, None)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(adb_devs))) as pool:
-            for ok, did, pkg_found, rep in pool.map(_process_adb_device, adb_devs):
-                if pkg_found:
-                    checked_pkg = pkg_found
-                if ok:
-                    sent_ids.append(did)
-                else:
-                    offline_ids.append(did)
-                if rep:
-                    device_reports.append(rep)
+        import asyncio as _asyncio
+
+        def _run_adb_pool():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(adb_devs))) as pool:
+                return list(pool.map(_process_adb_device, adb_devs))
+
+        for ok, did, pkg_found, rep in await _asyncio.to_thread(_run_adb_pool):
+            if pkg_found:
+                checked_pkg = pkg_found
+            if ok:
+                sent_ids.append(did)
+            else:
+                offline_ids.append(did)
+            if rep:
+                device_reports.append(rep)
 
     if payload.action_type == "check_app" and checked_pkg:
         installed_cnt = sum(1 for r in device_reports if r.installed)
@@ -754,6 +761,7 @@ def _to_saved_package_response(sp: SavedPackage) -> SavedPackageResponse:
     return SavedPackageResponse(
         id=sp.id,
         package_name=sp.package_name,
+        source_url=sp.source_url,
         created_at=sp.created_at,
         expires_at=sp.expires_at,
         days_remaining=days,
@@ -782,7 +790,8 @@ def save_package(
     db: Session = Depends(get_db),
 ):
     _purge_expired_packages(db)
-    pkg = _extract_pkg_name(payload.package_name)
+    raw = payload.package_name.strip()
+    pkg = _extract_pkg_name(raw)
     if not pkg:
         raise HTTPException(status_code=400, detail="Invalid package name.")
 
@@ -795,11 +804,18 @@ def save_package(
     )
     if existing:
         existing.expires_at = expires
+        existing.source_url = raw
         db.commit()
         db.refresh(existing)
         return _to_saved_package_response(existing)
 
-    sp = SavedPackage(owner_id=current_user.id, package_name=pkg, created_at=now, expires_at=expires)
+    sp = SavedPackage(
+        owner_id=current_user.id,
+        package_name=pkg,
+        source_url=raw,
+        created_at=now,
+        expires_at=expires,
+    )
     db.add(sp)
     db.commit()
     db.refresh(sp)
@@ -822,6 +838,162 @@ def delete_saved_package(
     db.delete(sp)
     db.commit()
     return {"message": "Saved package deleted."}
+
+
+def _open_play_store_on_device(adb_bin: str, serial: str, pkg: str, source_url: Optional[str] = None) -> None:
+    import subprocess
+    target_url = (
+        source_url
+        if source_url and source_url.startswith(("http://", "https://", "market://"))
+        else f"market://details?id={pkg}"
+    )
+    subprocess.run([adb_bin, "-s", serial, "shell", "input", "keyevent", "224"], capture_output=True, timeout=4)
+    subprocess.run(
+        [adb_bin, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", target_url],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+
+
+def _tap_play_store_install_button(adb_bin: str, serial: str) -> bool:
+    """Locate visible Play Store 'Install' button via uiautomator dump and tap it."""
+    import re
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    proc = subprocess.run(
+        [adb_bin, "-s", serial, "exec-out", "uiautomator", "dump", "/dev/tty"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    xml_start = proc.stdout.find("<?xml")
+    if xml_start == -1:
+        xml_start = proc.stdout.find("<hierarchy")
+    if xml_start == -1:
+        return False
+    xml_text = proc.stdout[xml_start:]
+    xml_end = xml_text.rfind("</hierarchy>")
+    if xml_end != -1:
+        xml_text = xml_text[: xml_end + len("</hierarchy>")]
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip().lower()
+        desc = (node.attrib.get("content-desc") or "").strip().lower()
+        if txt == "install" or desc == "install":
+            bounds = node.attrib.get("bounds", "")
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                subprocess.run([adb_bin, "-s", serial, "shell", "input", "tap", str(cx), str(cy)], capture_output=True, timeout=5)
+                return True
+    return False
+
+
+@router.post("/control/prepare-package")
+async def prepare_package_on_devices(
+    payload: dict,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    """
+    Check if package is installed on target online ADB devices; if not installed,
+    open Google Play Store immediately (non-blocking) so the live screen shows it.
+    """
+    import asyncio
+    import shutil
+    import subprocess
+
+    raw = str(payload.get("package_name", "")).strip()
+    pkg = _extract_pkg_name(raw)
+    if not pkg or "." not in pkg:
+        raise HTTPException(status_code=400, detail="Valid package name or Play Store URL is required.")
+
+    control_mode = str(payload.get("control_mode", "all"))
+    target_device_ids = payload.get("target_device_ids") or []
+
+    q = db.query(ManagedDevice).filter(
+        ManagedDevice.deleted_at.is_(None),
+        ManagedDevice.is_authorized.is_(True),
+        ManagedDevice.connection_status == "online",
+    )
+    if "admin" not in current_user.role_names:
+        q = q.filter(ManagedDevice.owner_id == current_user.id)
+    if control_mode in {"selected", "single"} and target_device_ids:
+        q = q.filter(ManagedDevice.id.in_(target_device_ids))
+    devices = q.all()
+
+    adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
+    adb_hash = hash_device_token("adb-local")
+    adb_devs = [d for d in devices if d.device_token_hash == adb_hash]
+
+    def _check_and_open():
+        results = []
+        for d in adb_devs:
+            try:
+                chk = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg], capture_output=True, text=True, timeout=5)
+                installed = "package:" in chk.stdout
+                opened = False
+                if not installed:
+                    _open_play_store_on_device(adb_bin, d.device_uid, pkg, raw if raw.startswith(("http://", "https://", "market://")) else None)
+                    opened = True
+                results.append({"device_id": d.id, "device_name": d.device_name, "installed": installed, "play_store_opened": opened})
+            except Exception:
+                results.append({"device_id": d.id, "device_name": d.device_name, "installed": False, "play_store_opened": False})
+        return results
+
+    res_list = await asyncio.to_thread(_check_and_open)
+    return {
+        "package_name": pkg,
+        "any_not_installed": any(not r["installed"] for r in res_list),
+        "devices": res_list,
+    }
+
+
+@router.post("/control/tap-install")
+async def tap_install_on_devices(
+    payload: dict,
+    current_user: User = Depends(require_roles("operator", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Tap the visible 'Install' button on Play Store screen across target online ADB devices."""
+    import asyncio
+    import shutil
+
+    control_mode = str(payload.get("control_mode", "all"))
+    target_device_ids = payload.get("target_device_ids") or []
+    q = db.query(ManagedDevice).filter(
+        ManagedDevice.deleted_at.is_(None),
+        ManagedDevice.is_authorized.is_(True),
+        ManagedDevice.connection_status == "online",
+    )
+    if "admin" not in current_user.role_names:
+        q = q.filter(ManagedDevice.owner_id == current_user.id)
+    if control_mode in {"selected", "single"} and target_device_ids:
+        q = q.filter(ManagedDevice.id.in_(target_device_ids))
+    devices = q.all()
+    adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
+    adb_hash = hash_device_token("adb-local")
+    adb_devs = [d for d in devices if d.device_token_hash == adb_hash]
+
+    def _tap_all():
+        tapped = 0
+        for d in adb_devs:
+            try:
+                if _tap_play_store_install_button(adb_bin, d.device_uid):
+                    tapped += 1
+            except Exception:
+                pass
+        return tapped
+
+    tapped_count = await asyncio.to_thread(_tap_all)
+    return {"tapped_count": tapped_count, "total_devices": len(adb_devs)}
 
 
 @router.post("/control/batch-cancel")
@@ -855,6 +1027,12 @@ async def run_batch_check(
     if not packages:
         raise HTTPException(status_code=400, detail="No valid package names provided.")
 
+    saved_url_map = {
+        sp.package_name: sp.source_url
+        for sp in db.query(SavedPackage).filter(SavedPackage.owner_id == current_user.id).all()
+        if sp.source_url
+    }
+
     q = db.query(ManagedDevice).filter(
         ManagedDevice.deleted_at.is_(None),
         ManagedDevice.is_authorized.is_(True),
@@ -882,6 +1060,36 @@ async def run_batch_check(
             break
         pkg_passed = 0
         pkg_failed = 0
+
+        # If not installed (e.g. uninstalled by a previous batch run), open Play Store and wait for install
+        def _check_missing():
+            missing = []
+            for d in adb_devs:
+                chk = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg], capture_output=True, text=True, timeout=5)
+                if "package:" not in chk.stdout:
+                    missing.append(d)
+            return missing
+
+        missing_devs = await asyncio.to_thread(_check_missing)
+        if missing_devs:
+            src_url = saved_url_map.get(pkg)
+            for d in missing_devs:
+                await asyncio.to_thread(_open_play_store_on_device, adb_bin, d.device_uid, pkg, src_url)
+            await sio.emit(
+                "autocheck_progress",
+                {
+                    "percent": min(95, int(((pkg_idx - 1) / max(1, total_packages)) * 100) + 1),
+                    "stage": f"{pkg} not installed — opened Google Play Store. Click Install on screen (waiting up to 90s)...",
+                    "package_name": pkg,
+                },
+            )
+            for _ in range(45):
+                if _batch_cancel_requested:
+                    break
+                await asyncio.sleep(2)
+                still_missing = await asyncio.to_thread(_check_missing)
+                if not still_missing:
+                    break
 
         for run_num in range(1, payload.runs_per_package + 1):
             if _batch_cancel_requested:

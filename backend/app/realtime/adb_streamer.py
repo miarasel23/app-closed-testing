@@ -20,15 +20,15 @@ _watchers: Dict[str, Set[int]] = {}  # sid -> set of device_ids
 
 def _capture_jpeg_b64(serial: str) -> tuple[str | None, int | None, int | None]:
     adb_bin = shutil.which("adb") or "/Users/mdraselmia/Library/Android/sdk/platform-tools/adb"
-    proc = subprocess.run(
-        [adb_bin, "-s", serial, "exec-out", "screencap", "-p"],
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        return None, None, None
     try:
+        proc = subprocess.run(
+            [adb_bin, "-s", serial, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None, None, None
         img = Image.open(BytesIO(proc.stdout)).convert("RGB")
         target_w = 480
         target_h = max(320, int(img.height * (target_w / img.width)))

@@ -65,6 +65,7 @@ type ControlMode = "all" | "selected" | "single";
 interface SavedPackageItem {
   id: number;
   package_name: string;
+  source_url?: string | null;
   created_at: string;
   expires_at: string;
   days_remaining: number;
@@ -105,14 +106,21 @@ export default function MasterControlPage() {
   const [uninstallAfterTest, setUninstallAfterTest] = useState(true);
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchSummary, setBatchSummary] = useState<BatchSummaryItem[] | null>(null);
+  const [playStorePrompt, setPlayStorePrompt] = useState<{ package_name: string } | null>(null);
+  const [tappingInstall, setTappingInstall] = useState(false);
   const socketRef = useRef<Socket | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastPreparedRef = useRef<string>("");
 
   const loadDevices = () => {
     apiFetch<DeviceItem[]>("/devices")
       .then((list) => {
         setDevices(list);
-        if (!masterId && list.length > 0) setMasterId(list[0].id);
+        setMasterId((prev) => {
+          if (prev && list.some((d) => d.id === prev && d.connection_status === "online")) return prev;
+          const firstOnline = list.find((d) => d.connection_status === "online");
+          return firstOnline ? firstOnline.id : list[0]?.id ?? null;
+        });
         const onlineIds = list.filter((d) => d.connection_status === "online").map((d) => d.id);
         if (onlineIds.length > 0 && socketRef.current) {
           socketRef.current.emit("start_adb_stream", { device_ids: onlineIds });
@@ -163,6 +171,67 @@ export default function MasterControlPage() {
       socket.disconnect();
     };
   }, []);
+
+  useEffect(() => {
+    const onlineIds = devices.filter((d) => d.connection_status === "online").map((d) => d.id);
+    if (onlineIds.length > 0 && socketRef.current) {
+      socketRef.current.emit("start_adb_stream", { device_ids: onlineIds });
+    }
+  }, [masterId, devices]);
+
+  useEffect(() => {
+    const raw = packageInput.trim();
+    const looksValid = /^[a-zA-Z0-9_]+\.[a-zA-Z0-9_.]+$/.test(raw) || raw.includes("play.google.com");
+    const hasOnline = devices.some((d) => d.connection_status === "online");
+    if (!looksValid || !hasOnline || raw === lastPreparedRef.current) return;
+
+    const timer = setTimeout(async () => {
+      lastPreparedRef.current = raw;
+      try {
+        const res = await apiFetch<{ package_name: string; any_not_installed: boolean }>(
+          "/control/prepare-package",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              package_name: raw,
+              control_mode: mode,
+              target_device_ids: targetIdsForDispatch(),
+            }),
+          }
+        );
+        if (res.any_not_installed) {
+          setPlayStorePrompt({ package_name: res.package_name });
+        } else {
+          setPlayStorePrompt(null);
+        }
+      } catch {
+        // ignore transient errors while typing
+      }
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [packageInput, devices.length]);
+
+  const handleTapInstall = async () => {
+    setTappingInstall(true);
+    try {
+      const res = await apiFetch<{ tapped_count: number; total_devices: number }>("/control/tap-install", {
+        method: "POST",
+        body: JSON.stringify({
+          control_mode: mode,
+          target_device_ids: targetIdsForDispatch(),
+        }),
+      });
+      if (res.tapped_count > 0) {
+        addToast(`Tapped Install on ${res.tapped_count} device(s)`, "success");
+      } else {
+        addToast("Install button not found automatically — tap Install directly on the live screen", "warning");
+      }
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : "Tap Install failed", "error");
+    } finally {
+      setTappingInstall(false);
+    }
+  };
 
   const targetIdsForDispatch = (): number[] => {
     if (mode === "all") return devices.filter((d) => d.connection_status === "online").map((d) => d.id);
@@ -304,7 +373,7 @@ export default function MasterControlPage() {
           runs_per_package: batchRunsPerPkg,
           uninstall_after_test: uninstallAfterTest,
           control_mode: mode,
-          target_device_ids: targetIdsForDispatch,
+          target_device_ids: targetIdsForDispatch(),
         }),
       });
       setBatchSummary(res.summaries);
@@ -491,6 +560,20 @@ export default function MasterControlPage() {
           </div>
 
           {/* Hardware Navigation */}
+          {playStorePrompt && (
+            <div className="w-full mt-3 p-3 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span>
+                <strong>{playStorePrompt.package_name}</strong> is not installed. Google Play Store is open on screen — click <strong>Install</strong> on the screen or tap below:
+              </span>
+              <button
+                onClick={handleTapInstall}
+                disabled={tappingInstall}
+                className="px-3 py-1 rounded-md bg-[#16A36A] text-white font-semibold disabled:opacity-50"
+              >
+                {tappingInstall ? "Tapping..." : "Tap Install"}
+              </button>
+            </div>
+          )}
           <div className="flex items-center gap-3 mt-4">
             <button onClick={() => dispatchAction("back")} className="p-2.5 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-muted)]" title="Back">
               <ArrowLeft className="h-4 w-4" />
@@ -661,7 +744,7 @@ export default function MasterControlPage() {
                           className="font-mono truncate"
                           onClick={(e) => {
                             e.preventDefault();
-                            updatePackageInput(pkg.package_name);
+                            updatePackageInput(pkg.source_url || pkg.package_name);
                           }}
                           title="Click to load into input"
                         >

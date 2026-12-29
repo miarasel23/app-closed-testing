@@ -119,6 +119,7 @@ class SavedPackageCreate(BaseModel):
 class SavedPackageResponse(BaseModel):
     id: int
     package_name: str
+    source_url: Optional[str] = None
     created_at: datetime
     expires_at: datetime
     days_remaining: int

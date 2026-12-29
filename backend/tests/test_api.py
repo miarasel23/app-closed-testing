@@ -192,6 +192,7 @@ def test_saved_packages_expiry_and_batch_validation(client):
     assert res1.status_code == 201, res1.text
     pkg1 = res1.json()
     assert pkg1["package_name"] == "com.example.savedapp"
+    assert pkg1["source_url"] == "https://play.google.com/store/apps/details?id=com.example.savedapp"
     assert pkg1["days_remaining"] >= 59
 
     # 2. Save a second package
