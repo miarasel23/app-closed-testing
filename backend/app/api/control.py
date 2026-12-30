@@ -284,40 +284,16 @@ async def dispatch_control_action(
                 if payload.action_type == "launch_app":
                     cmd_args = [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
                 else:
-                    subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-c"], capture_output=True, timeout=5)
-                    launch_res = subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
-                        capture_output=True, text=True, timeout=10
+                    launch_ok, ui_ok, stability_ok, crashes, anrs, _ = _run_strict_package_check(
+                        adb_bin, d.device_uid, pkg, w, h, max_actions=5
                     )
-                    time.sleep(1.5)
-                    pid_after_launch = subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "pidof", pkg],
-                        capture_output=True, text=True, timeout=5
-                    )
-                    launch_ok = launch_res.returncode == 0 and bool(pid_after_launch.stdout.strip())
-
-                    ui_res = subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "--throttle", "150", "--pct-touch", "60", "--pct-motion", "25", "--pct-nav", "15", "40"],
-                        capture_output=True, text=True, timeout=25
-                    )
-                    pid_after_ui = subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "pidof", pkg],
-                        capture_output=True, text=True, timeout=5
-                    )
-                    ui_ok = ui_res.returncode == 0 and bool(pid_after_ui.stdout.strip())
-
-                    lc = subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-d", "-t", "300"], capture_output=True, text=True, timeout=8)
-                    pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
-                    crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
-                    anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
-                    stability_ok = crashes == 0 and anrs == 0
                     all_ok = launch_ok and ui_ok and stability_ok
                     return (True, d.id, pkg, DeviceCheckReport(
                         device_id=d.id, device_name=d.device_name, model=d.model,
                         installed=True, launch_ok=launch_ok, ui_ok=ui_ok, stability_ok=stability_ok,
                         crash_count=crashes, anr_count=anrs,
                         status="passed" if all_ok else "failed",
-                        detail="All launch, UI, and stability checks passed." if all_ok else f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}, anrs={anrs}",
+                        detail="All launch, UI, and stability checks passed (package-locked)." if all_ok else f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}, anrs={anrs}",
                     ))
 
             if cmd_args:
@@ -840,6 +816,156 @@ def delete_saved_package(
     return {"message": "Saved package deleted."}
 
 
+def _get_foreground_package(adb_bin: str, serial: str) -> Optional[str]:
+    """Return the currently resumed foreground Android package name."""
+    import re
+    import subprocess
+
+    for cmd in (
+        [adb_bin, "-s", serial, "shell", "dumpsys", "activity", "activities"],
+        [adb_bin, "-s", serial, "shell", "dumpsys", "window", "windows"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            for line in proc.stdout.splitlines():
+                if any(k in line for k in ("mResumedActivity", "topResumedActivity", "mCurrentFocus")):
+                    m = re.search(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/", line)
+                    if m:
+                        return m.group(1)
+        except Exception:
+            pass
+    return None
+
+
+def _ensure_package_foreground(adb_bin: str, serial: str, pkg: str) -> bool:
+    """Keep the target package in the foreground; relaunch if focus left the app."""
+    import subprocess
+    import time
+
+    fg = _get_foreground_package(adb_bin, serial)
+    if fg == pkg:
+        return True
+    subprocess.run(
+        [adb_bin, "-s", serial, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    time.sleep(1.0)
+    fg_after = _get_foreground_package(adb_bin, serial)
+    if fg_after == pkg:
+        return True
+    pid = subprocess.run([adb_bin, "-s", serial, "shell", "pidof", pkg], capture_output=True, text=True, timeout=4)
+    return bool(pid.stdout.strip()) and fg_after in (pkg, None)
+
+
+def _get_in_app_targets(adb_bin: str, serial: str, pkg: str, w: int, h: int) -> list[tuple[int, int]]:
+    """Extract safe clickable coordinates strictly belonging to `pkg`."""
+    import re
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    try:
+        proc = subprocess.run(
+            [adb_bin, "-s", serial, "exec-out", "uiautomator", "dump", "/dev/tty"],
+            capture_output=True,
+            text=True,
+            timeout=7,
+        )
+    except Exception:
+        return []
+
+    xml_start = proc.stdout.find("<?xml")
+    if xml_start == -1:
+        xml_start = proc.stdout.find("<hierarchy")
+    if xml_start == -1:
+        return []
+    xml_text = proc.stdout[xml_start:]
+    xml_end = xml_text.rfind("</hierarchy>")
+    if xml_end != -1:
+        xml_text = xml_text[: xml_end + len("</hierarchy>")]
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    min_x, max_x = int(w * 0.04), int(w * 0.96)
+    min_y, max_y = int(h * 0.08), int(h * 0.90)
+    targets: list[tuple[int, int]] = []
+    for node in root.iter("node"):
+        if node.attrib.get("package") != pkg:
+            continue
+        if node.attrib.get("clickable") != "true":
+            continue
+        bounds = node.attrib.get("bounds", "")
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        if min_x <= cx <= max_x and min_y <= cy <= max_y:
+            targets.append((cx, cy))
+    return targets
+
+
+def _run_strict_package_check(
+    adb_bin: str, serial: str, pkg: str, w: int, h: int, max_actions: int = 5
+) -> tuple[bool, bool, bool, int, int, str]:
+    """
+    Launch and test ONLY `pkg` using package-filtered UI interactions.
+    Never taps or swipes when another app or system UI is in the foreground.
+    """
+    import re
+    import subprocess
+    import time
+
+    subprocess.run([adb_bin, "-s", serial, "logcat", "-c"], capture_output=True, timeout=5)
+    launch_res = subprocess.run(
+        [adb_bin, "-s", serial, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    time.sleep(1.5)
+    pid_l = subprocess.run([adb_bin, "-s", serial, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
+    launch_ok = launch_res.returncode == 0 and bool(pid_l.stdout.strip())
+
+    ui_ok = False
+    if launch_ok:
+        visited: set[tuple[int, int]] = set()
+        for step_idx in range(max_actions):
+            if not _ensure_package_foreground(adb_bin, serial, pkg):
+                break
+            targets = [pt for pt in _get_in_app_targets(adb_bin, serial, pkg, w, h) if pt not in visited]
+            if targets:
+                cx, cy = targets[0]
+                visited.add((cx, cy))
+                subprocess.run([adb_bin, "-s", serial, "shell", "input", "tap", str(cx), str(cy)], capture_output=True, timeout=5)
+            else:
+                # Safe middle-screen scroll strictly inside app viewport
+                sx, sy1, sy2 = w // 2, int(h * 0.65), int(h * 0.35)
+                subprocess.run(
+                    [adb_bin, "-s", serial, "shell", "input", "swipe", str(sx), str(sy1), str(sx), str(sy2), "300"],
+                    capture_output=True,
+                    timeout=5,
+                )
+            time.sleep(0.5)
+            fg_now = _get_foreground_package(adb_bin, serial)
+            if fg_now and fg_now != pkg:
+                # An in-app action opened an external app/link; return immediately to pkg
+                _ensure_package_foreground(adb_bin, serial, pkg)
+
+        pid_u = subprocess.run([adb_bin, "-s", serial, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
+        ui_ok = bool(pid_u.stdout.strip())
+
+    lc = subprocess.run([adb_bin, "-s", serial, "logcat", "-d", "-t", "250"], capture_output=True, text=True, timeout=8)
+    pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
+    crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
+    anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
+    stability_ok = crashes == 0 and anrs == 0
+    return launch_ok, ui_ok, stability_ok, crashes, anrs, f"launch={launch_ok}, ui={ui_ok}, crashes={crashes}, anrs={anrs}"
+
+
 def _open_play_store_on_device(adb_bin: str, serial: str, pkg: str, source_url: Optional[str] = None) -> None:
     import subprocess
     target_url = (
@@ -1110,27 +1236,11 @@ async def run_batch_check(
                     inst = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pm", "path", pkg], capture_output=True, text=True, timeout=5)
                     if "package:" not in inst.stdout:
                         return ("not_installed", False, False, False, 0, 0, "Not installed on device")
-                    subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-c"], capture_output=True, timeout=5)
-                    l_res = subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
-                        capture_output=True, text=True, timeout=8
+                    w = d.screen_width or 720
+                    h = d.screen_height or 1600
+                    launch_ok, ui_ok, stab_ok, crashes, anrs, _ = _run_strict_package_check(
+                        adb_bin, d.device_uid, pkg, w, h, max_actions=4
                     )
-                    time.sleep(1.0)
-                    pid_l = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
-                    launch_ok = l_res.returncode == 0 and bool(pid_l.stdout.strip())
-
-                    u_res = subprocess.run(
-                        [adb_bin, "-s", d.device_uid, "shell", "monkey", "-p", pkg, "--throttle", "100", "--pct-touch", "60", "--pct-motion", "25", "--pct-nav", "15", "20"],
-                        capture_output=True, text=True, timeout=15
-                    )
-                    pid_u = subprocess.run([adb_bin, "-s", d.device_uid, "shell", "pidof", pkg], capture_output=True, text=True, timeout=5)
-                    ui_ok = u_res.returncode == 0 and bool(pid_u.stdout.strip())
-
-                    lc = subprocess.run([adb_bin, "-s", d.device_uid, "logcat", "-d", "-t", "200"], capture_output=True, text=True, timeout=6)
-                    pkg_lines = "\n".join(line for line in lc.stdout.splitlines() if pkg in line)
-                    crashes = len(re.findall(r"(FATAL EXCEPTION|AndroidRuntime:.*Exception|Process .* has died)", pkg_lines, re.IGNORECASE))
-                    anrs = len(re.findall(r"(ANR in |Application Not Responding)", pkg_lines, re.IGNORECASE))
-                    stab_ok = crashes == 0 and anrs == 0
                     status_val = "passed" if (launch_ok and ui_ok and stab_ok) else "failed"
                     return (status_val, True, launch_ok, ui_ok, crashes, anrs, f"Run {run_num}/{payload.runs_per_package}")
                 except Exception as exc:

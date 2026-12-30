@@ -41,6 +41,43 @@ export async function apiFetch<T>(
     );
   }
 
+  // Silent refresh on 401 so user stays logged in until explicit logout
+  if (
+    res.status === 401 &&
+    token === undefined &&
+    typeof window !== "undefined" &&
+    !path.startsWith("/auth/login") &&
+    !path.startsWith("/auth/refresh")
+  ) {
+    const refreshToken = localStorage.getItem("apptesthub_refresh_token");
+    if (refreshToken) {
+      try {
+        const refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (refreshRes.ok) {
+          const data = (await refreshRes.json()) as {
+            access_token: string;
+            refresh_token?: string;
+          };
+          localStorage.setItem("apptesthub_access_token", data.access_token);
+          if (data.refresh_token) {
+            localStorage.setItem("apptesthub_refresh_token", data.refresh_token);
+          }
+          headers.set("Authorization", `Bearer ${data.access_token}`);
+          res = await fetch(`${API_BASE}${path}`, {
+            ...options,
+            headers,
+          });
+        }
+      } catch {
+        // fall through to normal error handling
+      }
+    }
+  }
+
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {

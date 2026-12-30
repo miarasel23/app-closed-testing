@@ -23,8 +23,8 @@ class Settings(BaseSettings):
 
     SECRET_KEY: str = "dev-insecure-secret-key-change-in-production-64-chars-minimum"
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 5256000
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 3650
 
     DATABASE_URL: str = "sqlite:///./omnicontrol_dev.db"
     REDIS_URL: str = "redis://localhost:6379/0"
